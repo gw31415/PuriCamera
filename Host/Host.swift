@@ -213,7 +213,7 @@ final class Session {
     } else {
       armStall()
     }
-    update(idle ? "カメラの使用待ち" : "配信中")
+    update(idle ? "外部アプリの使用待ち" : "配信中")
   }
   func armStall() {
     if stall == nil {
@@ -249,7 +249,7 @@ final class Session {
     old?.close()
     if !paused { armStall() }
     reconcile()
-    update(paused ? "カメラの使用待ち" : "配信中")
+    update(paused ? "外部アプリの使用待ち" : "配信中")
   }
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
@@ -475,23 +475,17 @@ struct QuickMenu: View {
           Image(systemName: "gearshape")
         }.buttonStyle(.plain).help("設定")
       }
-      HStack(spacing: 14) {
-        ModelBadge(file: studio.selected).frame(width: 76, height: 76)
-        VStack(alignment: .leading, spacing: 8) {
-          Text(studio.selected?.name ?? "モデル").font(.headline)
-          HStack {
-            Button("ライブ", systemImage: "video.fill") { open(.live) }.buttonStyle(.borderedProminent)
-            Button("静止画", systemImage: "camera") { open(.photo) }
-          }.disabled(!studio.connected)
-        }
-      }.frame(maxWidth: .infinity, alignment: .leading).padding(14).background(
-        LinearGradient(
-          colors: [.cyan.opacity(0.16), .indigo.opacity(0.15), .pink.opacity(0.12)],
-          startPoint: .topLeading, endPoint: .bottomTrailing),
-        in: RoundedRectangle(cornerRadius: 16))
+      InlineModel(compact: true).frame(height: 104)
+        .frame(maxWidth: .infinity, alignment: .leading).padding(14).background(
+          LinearGradient(
+            colors: [.cyan.opacity(0.16), .indigo.opacity(0.15), .pink.opacity(0.12)],
+            startPoint: .topLeading, endPoint: .bottomTrailing),
+          in: RoundedRectangle(cornerRadius: 16))
       HStack {
         Circle().fill(state.current == nil ? Color.secondary : .green).frame(width: 8, height: 8)
-        Text(state.message).font(.callout.weight(.medium)).fixedSize(
+        Text(state.message).font(
+          .callout.weight(.medium)
+        ).fixedSize(
           horizontal: false, vertical: true)
         Spacer()
         if let m = state.current { Text(m.label).font(.caption).foregroundStyle(.secondary) }

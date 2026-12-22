@@ -10,8 +10,6 @@ private func previewVisible(_ phase: ScenePhase) -> Bool {
 }
 
 enum Page: String, CaseIterable, Identifiable, Hashable {
-  case live = "ライブプレビュー"
-  case photo = "静止画"
   case face = "顔入力"
   case parameters = "Live2D"
   case models = "モデル"
@@ -20,8 +18,6 @@ enum Page: String, CaseIterable, Identifiable, Hashable {
   var id: String { rawValue }
   var icon: String {
     switch self {
-    case .live: return "video.fill"
-    case .photo: return "camera"
     case .face: return "faceid"
     case .parameters: return "slider.horizontal.3"
     case .models: return "square.3.layers.3d"
@@ -86,42 +82,141 @@ struct Monitor: View {
       }.clipShape(.rect(cornerRadius: 17))
   }
 }
-struct OutputView: View {
+private struct BadgeFrame: View {
+  @ObservedObject var display = Studio.shared.preview
+  var body: some View {
+    GeometryReader { area in
+      if let image = display.image {
+        Image(decorative: image, scale: 1).resizable().scaledToFill()
+          .frame(width: area.size.width, height: area.size.height)
+          .clipShape(Circle())
+      } else {
+        Circle().fill(.black.opacity(0.6)).overlay { ProgressView().tint(.white) }
+      }
+    }
+    .allowsHitTesting(false)
+  }
+}
+
+struct InlineModel: View {
   @ObservedObject var studio = Studio.shared
-  let photo: Bool
+  @Environment(\.scenePhase) private var phase
   @State private var token = UUID()
-  @Environment(\.scenePhase) var phase
-  func update() {
-    if previewVisible(phase) && studio.connected {
-      studio.watch(token, studio.selection, once: photo)
-    } else {
-      studio.watch(token, nil)
+  @State private var playing = false
+  @State private var visible = false
+  var covered = false
+  var compact = false
+
+  private var available: Bool { studio.connected && studio.editorOwner == nil && !covered }
+  private var showing: Bool { playing && available && visible && previewVisible(phase) }
+  private func sync() {
+    studio.watch(token, showing ? studio.selection : nil)
+  }
+  private var avatar: some View {
+    ModelBadge(file: studio.selected)
+      .overlay {
+        if showing {
+          BadgeFrame().overlay(Circle().stroke(.white, lineWidth: 2))
+        }
+      }
+      .overlay(alignment: .bottomTrailing) {
+        if available {
+          Image(systemName: showing ? "pause.fill" : "play.fill")
+            .font(compact ? .caption.bold() : .body.bold())
+            .foregroundStyle(.white)
+            .frame(width: compact ? 28 : 40, height: compact ? 28 : 40)
+            .background(showing ? Color.indigo : Color.blue, in: Circle())
+            .overlay(Circle().stroke(.white, lineWidth: 2))
+        }
+      }
+  }
+  private var caption: some View {
+    VStack(spacing: 6) {
+      Text(studio.selected?.name ?? "PuriCamera").font(compact ? .headline : .title2.bold())
+        .lineLimit(1).minimumScaleFactor(0.8)
+      if available {
+        Label(
+          showing ? "プレビューを停止" : "ライブプレビュー",
+          systemImage: showing ? "pause.circle.fill" : "video.fill"
+        )
+        .foregroundStyle(.blue).font(.subheadline.weight(.medium))
+      } else if studio.editorOwner != nil {
+        Text("調整中").font(.caption).foregroundStyle(.secondary)
+      }
     }
   }
   var body: some View {
-    VStack(spacing: 16) {
-      if studio.connected {
-        Monitor()
-        HStack {
-          Label(studio.selected?.name ?? "モデル", systemImage: "person.crop.circle")
-          Spacer()
-          if photo {
-            Button("撮り直す", systemImage: "camera") { update() }
-          } else {
-            Label("ライブ", systemImage: "circle.fill").foregroundStyle(.green)
-          }
-        }.font(.callout)
-      } else {
-        ContentUnavailableView(
-          "接続待ち", systemImage: "video.slash", description: Text("iPhoneとMacを接続してください。"))
-      }
-    }.padding().onAppear { update() }.onChange(of: phase) { _, _ in update() }.onChange(
-      of: studio.connected
-    ) { _, _ in update() }.onChange(of: studio.selection) { _, _ in update() }.onDisappear {
+    Button {
+      playing.toggle()
+    } label: {
+      let layout =
+        compact ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 14))
+      layout {
+        avatar.frame(maxWidth: compact ? 104 : .infinity, maxHeight: compact ? 104 : .infinity)
+        caption
+      }.contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(!available)
+    .accessibilityValue(showing ? "プレビュー中" : "停止中")
+    .onAppear {
+      visible = true
+      sync()
+    }
+    .onDisappear {
+      visible = false
+      playing = false
       studio.watch(token, nil)
     }
+    .onChange(of: showing) { _, _ in sync() }
+    .onChange(of: studio.connected) { _, connected in if !connected { playing = false } }
+    .onChange(of: studio.selection) { _, _ in if showing { sync() } }
+    #if os(macOS)
+      .background(
+        MenuVisibility { shown in
+          visible = shown
+          if !shown {
+            playing = false
+            studio.watch(token, nil)
+          }
+        })
+    #endif
   }
 }
+
+#if os(macOS)
+  // MenuBarExtra may retain its SwiftUI hierarchy while the menu is hidden.
+  private struct MenuVisibility: NSViewRepresentable {
+    let changed: (Bool) -> Void
+    init(_ changed: @escaping (Bool) -> Void) { self.changed = changed }
+    final class Observer: NSView {
+      var changed: ((Bool) -> Void)?
+      override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self)
+        if let window {
+          NotificationCenter.default.addObserver(
+            self, selector: #selector(refresh), name: NSWindow.didChangeOcclusionStateNotification,
+            object: window)
+        }
+        refresh()
+      }
+      @objc func refresh() {
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { return }
+          changed?(window?.occlusionState.contains(.visible) == true)
+        }
+      }
+    }
+    func makeNSView(context: Context) -> Observer {
+      let v = Observer()
+      v.changed = changed
+      return v
+    }
+    func updateNSView(_ view: Observer, context: Context) { view.changed = changed }
+  }
+#endif
+
 struct AdjustmentRow: View {
   let label: String
   @Binding var x: Float
@@ -314,7 +409,13 @@ struct Editor: View {
       }
     }
     .navigationTitle(channel?.name ?? parameter?.name ?? "調整")
-    .onAppear { refresh() }.onDisappear { studio.watch(token, nil) }
+    .onAppear {
+      studio.editorOwner = token
+      refresh()
+    }.onDisappear {
+      studio.watch(token, nil)
+      if studio.editorOwner == token { studio.editorOwner = nil }
+    }
     .onChange(of: value) { _, _ in
       before = false
       refresh()
@@ -507,7 +608,6 @@ struct CommonPage: View {
     case .face: FaceView()
     case .parameters: ParameterList()
     case .models: ModelsView()
-    case .live, .photo: OutputView(photo: page == .photo)
     default: EmptyView()
     }
   }

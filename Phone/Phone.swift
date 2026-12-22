@@ -55,10 +55,15 @@ final class Tracker: NSObject, ARSessionDelegate {
   var renderQueue = DispatchQueue(label: "avatar.gpu", qos: .userInitiated)
   var engine = VideoEngine()
   var began = 0.0
+  private var interrupted = false
+  private var hasFace = false
+  private var lastStatus = ""
   func status(_ text: String) {
+    lastStatus = text
     publish(
-      text, listener != nil, committed.flatMap { requests[$0]?.mode }, streaming,
-      committed.map { !paused.contains($0) } ?? false)
+      interrupted ? "カメラ中断中" : streaming && !hasFace ? "顔を探しています" : text, listener != nil,
+      committed.flatMap { requests[$0]?.mode }, streaming && hasFace && !interrupted,
+      !interrupted && hasFace && (committed.map { !paused.contains($0) } ?? false))
   }
   var streaming = false
   var preference: (Route) -> Void = { _ in }
@@ -112,9 +117,12 @@ final class Tracker: NSObject, ARSessionDelegate {
   func syncCamera() {
     let wanted =
       listener != nil
-      && (Studio.shared.localWatching || Studio.shared.remoteWatching
+      && (committed != nil || calibrationID != nil || Studio.shared.localWatching
+        || Studio.shared.remoteWatching
         || requests.keys.contains { !paused.contains($0) })
     guard wanted != streaming else { return }
+    interrupted = false
+    hasFace = false
     streaming = wanted
     if wanted {
       let t = DispatchSource.makeTimerSource(queue: work)
@@ -140,7 +148,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       encoding = false
       face = [:]
       seen = 0
-      if listener != nil { status("カメラの使用待ち") }
+      if listener != nil { status("Macの外部アプリ待ち") }
     }
   }
   func accept(_ c: NWConnection) {
@@ -174,7 +182,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       if p.kind == "pause" {
         self.paused.insert(id)
         self.syncCamera()
-        self.status("カメラの使用待ち")
+        self.status("Macの外部アプリ待ち")
       } else if p.kind == "resume" {
         self.paused.remove(id)
         self.syncCamera()
@@ -201,7 +209,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         if let route = self.requests[id]?.policy { self.preference(route) }
         self.status(
           self.paused.contains(id)
-            ? "カメラの使用待ち" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "Macへ表情を送信中")
+            ? "Macの外部アプリ待ち" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "Macへ表情を送信中")
         link.send(Packet(kind: "ack", id: p.id))
       }
     }
@@ -211,6 +219,8 @@ final class Tracker: NSObject, ARSessionDelegate {
     listener?.cancel()
     listener = nil
     streaming = false
+    interrupted = false
+    hasFace = false
     tick?.cancel()
     tick = nil
     generation += 1
@@ -228,8 +238,33 @@ final class Tracker: NSObject, ARSessionDelegate {
     Studio.shared.attach(nil)
     Studio.shared.changed = nil
     Studio.shared.demand = nil
+    calibrationID = nil
+    calibrationState(nil)
     calibrate()
     status(reason)
+  }
+  private var calibrationID: UUID?
+  private var candidate: simd_quatf?
+  private var count = 0
+  var calibrationState: (String?) -> Void = { _ in }
+  func requestCalibration() {
+    guard listener != nil, calibrationID == nil else { return }
+    let id = UUID()
+    calibrationID = id
+    candidate = nil
+    count = 0
+    calibrationState("正面を確認中")
+    syncCamera()
+    work.asyncAfter(deadline: .now() + 6) { [weak self] in
+      guard let self, self.calibrationID == id else { return }
+      self.calibrationID = nil
+      self.calibrationState("再試行")
+      work.asyncAfter(deadline: .now() + 3) { [weak self] in
+        guard let self, self.calibrationID == nil else { return }
+        self.calibrationState(nil)
+      }
+      self.syncCamera()
+    }
   }
   func calibrate() {
     samples = 0
@@ -240,30 +275,50 @@ final class Tracker: NSObject, ARSessionDelegate {
   }
   func sessionWasInterrupted(_ session: ARSession) {
     guard streaming else { return }
+    interrupted = true
+    seen = 0
+    hasFace = false
     status("カメラ中断中")
   }
   func sessionInterruptionEnded(_ session: ARSession) {
     if streaming {
-      calibrate()
+      interrupted = false
+      if calibrationID == nil {
+        if samples < 30 { calibrate() }
+      } else {
+        count = 0
+        candidate = nil
+      }
       status("顔追跡中")
     }
   }
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
-    guard listener != nil, let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first,
+    guard streaming, !interrupted, let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first,
       a.isTracked
     else { return }
     let cam = frame.camera
     let portrait = cam.viewMatrix(for: .portrait)
     let quarter = simd_quatf(cam.viewMatrix(for: .landscapeRight) * portrait.inverse)
     let roll = rotation.angle(at: frame.timestamp)
-    if roll == nil && motion.isDeviceMotionActive && samples == 0
+    if roll == nil && motion.isDeviceMotionActive && (samples == 0 || calibrationID != nil)
       && frame.timestamp - motionStart < 0.5
     {
       return
     }
     let orientation = RotationFilter.corrected(
       simd_quatf(portrait * a.transform), quarterTurn: quarter, roll: roll ?? 0)
-    if samples < 30 {
+    if calibrationID != nil {
+      count += 1
+      candidate = simd_slerp(candidate ?? orientation, orientation, 1 / Float(count))
+      if count == 30 {
+        neutral = candidate
+        samples = 30
+        calibrationID = nil
+        calibrationState(nil)
+        syncCamera()
+        guard streaming else { return }
+      }
+    } else if samples < 30 {
       samples += 1
       neutral = simd_slerp(neutral ?? orientation, orientation, 1 / samples)
     }
@@ -304,8 +359,13 @@ final class Tracker: NSObject, ARSessionDelegate {
       }
       return
     }
-    let raw = now() - seen > 0.3 ? [:] : face
-    Studio.shared.sample(raw, seen: seen)
+    let fresh = !interrupted && seen > 0 && now() - seen <= 0.3
+    if fresh != hasFace {
+      hasFace = fresh
+      status(lastStatus)
+    }
+    let raw = fresh ? face : [:]
+    Studio.shared.sample(raw)
     guard requests.keys.contains(where: { !paused.contains($0) }) else { return }
     let values = pose.values(raw, Studio.shared.current)
     seq += 1
@@ -395,11 +455,15 @@ final class PhoneState: ObservableObject {
   @Published var message = "停止中"
   @Published var running = false
   @Published var tracking = false
+  @Published var calibration: String?
   @Published var live = false
   @Published var mount = "取得中"
   @Published var mode: Mode?
   let tracker = Tracker()
   init() {
+    tracker.calibrationState = { [weak self] value in
+      DispatchQueue.main.async { self?.calibration = value }
+    }
     tracker.preference = { [weak self] r in DispatchQueue.main.async { self?.route = r } }
     flow.beginRegistration = { [weak self] in
       self?.registering = true
@@ -458,7 +522,6 @@ struct Dashboard: View {
   @ObservedObject var studio = Studio.shared
   @State private var expanded = false
   @State private var page: Page?
-  @State private var calibrating = false
   var pairing: some View {
     PairControls(flow: state.flow, saved: state.code, forget: state.forget)
   }
@@ -469,7 +532,14 @@ struct Dashboard: View {
         HStack {
           Circle().fill(state.live ? .red : state.tracking ? .green : .secondary).frame(
             width: 9, height: 9)
-          Text(state.live ? "配信中" : state.tracking ? "プレビュー中" : state.message).font(
+          Text(
+            state.calibration == "再試行"
+              ? "顔を検出できませんでした"
+              : state.calibration
+                ?? (state.live
+                  ? "配信中"
+                  : state.tracking ? (state.mode == nil ? "追跡中" : "Macに接続中") : state.message)
+          ).font(
             .subheadline.bold())
         }.padding(.horizontal, 13).frame(minHeight: 39).background(.regularMaterial, in: Capsule())
         Spacer()
@@ -486,13 +556,7 @@ struct Dashboard: View {
         Text("Macとペアリング").font(.title2.bold())
         pairing.padding()
       } else {
-        ModelBadge(file: studio.selected).frame(maxHeight: expanded ? 144 : 230)
-        Text(studio.selected?.name ?? "PuriCamera").font(.title2.bold()).minimumScaleFactor(0.7)
-          .lineLimit(1)
-        HStack {
-          StudioButton(page: .live, open: open).buttonStyle(.borderedProminent)
-          StudioButton(page: .photo, open: open).buttonStyle(.bordered)
-        }.frame(maxWidth: 280).disabled(!studio.connected)
+        InlineModel(covered: page != nil).frame(maxHeight: expanded ? 208 : 304)
       }
       Spacer(minLength: 0)
       if state.tracking {
@@ -530,18 +594,11 @@ struct Dashboard: View {
         if state.running {
           Button {
             let t = state.tracker
-            work.async { t.calibrate() }
-            calibrating = true
+            work.async { t.requestCalibration() }
           } label: {
-            Label(calibrating ? "正面を確認中" : "正面を再設定", systemImage: "faceid").frame(
+            Label(state.calibration ?? "正面を再設定", systemImage: "faceid").frame(
               maxWidth: .infinity)
-          }.buttonStyle(.borderedProminent).disabled(!state.tracking || calibrating)
-            .task(id: calibrating) {
-              if calibrating {
-                try? await Task.sleep(for: .seconds(1))
-                calibrating = false
-              }
-            }
+          }.buttonStyle(.borderedProminent).disabled(state.calibration == "正面を確認中")
           Button("停止", systemImage: "stop.fill", role: .destructive) {
             state.enabled = false
             state.stop()

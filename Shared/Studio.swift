@@ -113,8 +113,7 @@ final class Studio: ObservableObject {
   var remoteWatching = false
   var localWatching = false
   var watchID = UUID(), remoteWatchID = UUID()
-  var localAfter = 0.0, remoteAfter = 0.0
-  var remoteOnce = false
+  @Published var editorOwner: UUID?
 
   @Published var models = [ModelFile]()
   @Published var selection = Profile()
@@ -157,7 +156,7 @@ final class Studio: ObservableObject {
       self.pending = false
     }
   }
-  private var watchMode: UInt64 { localWatching ? (preview.once ? 2 : 1) : 0 }
+  private var watchMode: UInt64 { localWatching ? 1 : 0 }
   func attach(_ output: ((Packet) -> Void)?) {
     send = output
     remoteWatching = false
@@ -205,15 +204,13 @@ final class Studio: ObservableObject {
     case "watch":
       #if os(iOS)
         remoteWatchID = p.id
-        remoteAfter = now()
-        remoteOnce = p.seq == 2
         remoteWatching = p.seq != 0
         demand?(localWatching || remoteWatching)
       #endif
     case "sample":
       #if os(macOS)
         guard p.id == watchID, localWatching else { return }
-        if p.values.isEmpty && !preview.once {
+        if p.values.isEmpty {
           preview.draw([:])
           return
         }
@@ -291,38 +288,23 @@ final class Studio: ObservableObject {
     }
   }
   let preview = PreviewEngine()
-  func sample(_ raw: [String: Float], seen: Double) {
+  func sample(_ raw: [String: Float]) {
     guard localWatching || remoteWatching else { return }
 
-    if localWatching && (!preview.once || (!raw.isEmpty && seen > localAfter)) { preview.draw(raw) }
-    if remoteWatching && (!remoteOnce || (!raw.isEmpty && seen > remoteAfter)) {
+    if localWatching { preview.draw(raw) }
+    if remoteWatching {
       send?(
         Packet(
           kind: "sample", id: remoteWatchID,
           values: raw.isEmpty ? [] : Channel.all.map { raw[$0.id] ?? ($0.eye ? 1 : 0) }))
     }
   }
-  func watch(_ owner: UUID, _ draft: Profile?, once: Bool = false) {
+  func watch(_ owner: UUID, _ draft: Profile?) {
     work.async {
       let previous = self.localWatching
-      let wasStill = self.preview.once
       if let draft, let file = self.files.first(where: { $0.id == draft.model }) {
-        let start = !previous || once || self.preview.once
-        if start {
-          self.watchID = UUID()
-          self.localAfter = now()
-        }
-        if once {
-          let ticket = self.watchID
-          work.asyncAfter(deadline: .now() + 5) {
-            guard self.preview.owner == owner, self.preview.request == ticket,
-              self.preview.once
-            else { return }
-            self.watch(owner, nil)
-            self.report("顔を検出できません。iPhoneの正面で撮り直してください")
-          }
-        }
-        self.preview.configure(owner, file, draft, once: once, request: self.watchID)
+        if !previous { self.watchID = UUID() }
+        self.preview.configure(owner, file, draft, request: self.watchID)
         self.localWatching = true
       } else {
         guard self.preview.owner == owner else { return }
@@ -330,7 +312,7 @@ final class Studio: ObservableObject {
         self.preview.close()
       }
       #if os(macOS)
-        if previous != self.localWatching || once || wasStill {
+        if previous != self.localWatching {
           self.send?(Packet(kind: "watch", id: self.watchID, seq: self.watchMode))
         }
       #else
@@ -344,12 +326,12 @@ final class PreviewEngine: ObservableObject {
   @Published var value = [String: Float]()
   let gpu = DispatchQueue(label: "puri.preview", qos: .userInitiated)
   let context = CIContext()
-  var owner: UUID?, file: ModelFile?, profile = Profile(), once = false, busy = false
+  var owner: UUID?, file: ModelFile?, profile = Profile(), busy = false
   var request = UUID()
   var previewPose: PoseEngine?
   var renderer: Renderer?
-  func configure(_ id: UUID, _ f: ModelFile, _ draft: Profile, once: Bool, request: UUID) {
-    if owner != id || profile.model != draft.model || once {
+  func configure(_ id: UUID, _ f: ModelFile, _ draft: Profile, request: UUID) {
+    if owner != id || profile.model != draft.model {
       previewPose = try? PoseEngine(f)
       DispatchQueue.main.async {
         self.image = nil
@@ -359,13 +341,16 @@ final class PreviewEngine: ObservableObject {
     owner = id
     file = f
     profile = draft
-    self.once = once
     self.request = request
   }
   func close() {
     owner = nil
     file = nil
     previewPose = nil
+    DispatchQueue.main.async {
+      self.image = nil
+      self.value = [:]
+    }
     gpu.async { self.renderer = nil }
   }
   func draw(_ raw: [String: Float]) {
@@ -373,7 +358,6 @@ final class PreviewEngine: ObservableObject {
     let values = engine.values(raw, profile)
     guard !busy else { return }
     busy = true
-    let still = once
     let ticket = request
     gpu.async {
       let result: (CGImage, [String: Float])? = autoreleasepool {
@@ -398,7 +382,6 @@ final class PreviewEngine: ObservableObject {
           Studio.shared.watch(owner, nil)
           return
         }
-        if still { Studio.shared.watch(owner, nil) }
       }
     }
   }
