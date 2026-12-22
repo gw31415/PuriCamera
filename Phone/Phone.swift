@@ -174,7 +174,9 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
     link.packet = { [weak self, weak link] p in
       guard let self, let link else { return }
-      if self.committed == id, ["studio", "modify", "watch"].contains(p.kind) {
+      if self.committed == id,
+        p.kind.hasPrefix("model") || ["studio", "modify", "watch"].contains(p.kind)
+      {
         Studio.shared.receive(p)
         return
       }

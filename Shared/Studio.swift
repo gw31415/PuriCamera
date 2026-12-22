@@ -106,6 +106,11 @@ final class Studio: ObservableObject {
   // All mutable transport state is confined to work.
   var files = ModelFile.scan()
   var current: Profile
+  var transfer: ModelTransfer?
+  var failedModels = Set<String>()
+  var catalogReady = false
+  @Published var syncID: String?
+  @Published var syncProgress = 0.0
   var remoteIDs = [String]()
   var send: ((Packet) -> Void)?
   var demand: ((Bool) -> Void)?
@@ -158,6 +163,9 @@ final class Studio: ObservableObject {
   }
   private var watchMode: UInt64 { localWatching ? 1 : 0 }
   func attach(_ output: ((Packet) -> Void)?) {
+    resetTransfer()
+    failedModels.removeAll()
+    catalogReady = false
     send = output
     remoteWatching = false
     remoteIDs = []
@@ -173,11 +181,17 @@ final class Studio: ObservableObject {
     }
   }
   func receive(_ p: Packet) {
+    if p.kind.hasPrefix("model") {
+      receiveTransfer(p)
+      return
+    }
     switch p.kind {
     case "studio":
       guard let bytes = p.image, let other = try? JSONDecoder().decode(Catalog.self, from: bytes)
       else { return }
       remoteIDs = other.ids
+      catalogReady = true
+      syncMissing()
       #if os(macOS)
         if files.contains(where: { $0.id == other.profile.model }) {
           adopt(other.profile)
@@ -282,6 +296,7 @@ final class Studio: ObservableObject {
           }
           self.publish()
           self.announce()
+          self.syncMissing()
         }
       } catch { self.report(error.localizedDescription) }
       DispatchQueue.main.async { self.importing = false }

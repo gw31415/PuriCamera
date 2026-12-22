@@ -574,8 +574,30 @@ struct ModelsView: View {
   @ObservedObject var studio = Studio.shared
   @State private var picking = false
   @State private var choice: ModelFile?
+  @AppStorage("syncModels") private var syncModels = true
+  @State private var manual: ModelFile?
   var body: some View {
     List {
+      Section {
+        #if os(macOS)
+          Toggle("iPhoneに自動同期", isOn: $syncModels)
+            .onChange(of: syncModels) { _, enabled in
+              if enabled {
+                work.async {
+                  studio.failedModels.removeAll()
+                  studio.syncMissing()
+                }
+              }
+            }
+        #endif
+        if let id = studio.syncID {
+          ProgressView(value: studio.syncProgress) {
+            Text(studio.models.first { $0.id == id }?.name ?? "モデルを受信中")
+          } currentValueLabel: {
+            Text(studio.syncProgress == 1 ? "確認中" : studio.syncProgress.formatted(.percent))
+          }
+        }
+      }
       Section("モデルライブラリ") {
         ForEach(studio.models) { model in
           let match = studio.peer.contains(model.id)
@@ -585,8 +607,13 @@ struct ModelsView: View {
             let canChoose = match
           #endif
           let selected = studio.selection.model == model.id
+          #if os(macOS)
+            let transferable = studio.connected && !match && !model.bundled && studio.syncID == nil
+          #else
+            let transferable = false
+          #endif
           Button {
-            choice = model
+            if transferable { manual = model } else { choice = model }
           } label: {
             HStack {
               Image(systemName: selected ? "checkmark.circle.fill" : "person.crop.square").font(
@@ -594,21 +621,34 @@ struct ModelsView: View {
               ).foregroundStyle(selected ? Color.accentColor : .secondary)
               VStack(alignment: .leading, spacing: 4) {
                 Text(model.name)
-                Text(!studio.connected ? "接続待ち" : match ? "両端末で一致" : "相手側に同じモデルがありません").font(
+                Text(
+                  !studio.connected
+                    ? "接続待ち"
+                    : match
+                      ? "両端末で一致"
+                      : studio.syncID == model.id
+                        ? "同期中" : transferable ? "iPhoneに転送…" : "相手側にありません"
+                ).font(
                   .caption
                 ).foregroundStyle(.secondary)
               }
               Spacer()
             }.modifier(DetailRow())
-          }.disabled(selected || !canChoose || studio.pending)
+          }.disabled(!transferable && (selected || !canChoose || studio.pending))
         }
       }
       Section {
         Button("モデルを追加", systemImage: "plus") { picking = true }.disabled(studio.importing)
         if studio.importing { ProgressView() }
       } footer: {
-        Text("model3.json と関連ファイルを含むフォルダまたは ZIP を両端末で登録してください。モデルデータは転送されません。")
+        Text("Macに追加したモデルをiPhoneに同期します。使用するモデルは同期後に選んでください。")
       }
+    }.confirmationDialog(
+      "iPhoneに転送しますか？",
+      isPresented: Binding(get: { manual != nil }, set: { if !$0 { manual = nil } }),
+      presenting: manual
+    ) { model in
+      Button(model.name + " を転送") { work.async { studio.syncMissing(model.id) } }
     }.fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .zip]) { result in
       do { studio.install(try result.get()) } catch { studio.issue = error.localizedDescription }
     }.confirmationDialog(

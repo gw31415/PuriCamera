@@ -254,7 +254,7 @@ final class Session {
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
     if p.kind == "studio" { r.info = p }
-    if ["studio", "sample", "rejected"].contains(p.kind) {
+    if p.kind.hasPrefix("model") || ["studio", "sample", "rejected"].contains(p.kind) {
       if r === active { Studio.shared.receive(p) }
       return
     }

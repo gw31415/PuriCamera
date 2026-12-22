@@ -110,7 +110,7 @@ struct ModelFile: Identifiable {
     }
     return result
   }
-  static func install(_ source: URL) throws -> ModelFile {
+  static func install(_ source: URL, expected: String? = nil) throws -> ModelFile {
     let access = source.startAccessingSecurityScopedResource()
     defer { if access { source.stopAccessingSecurityScopedResource() } }
     let fm = FileManager.default
@@ -165,6 +165,7 @@ struct ModelFile: Identifiable {
     try fm.copyItem(at: url, to: dest.appendingPathComponent("model.model3.json"))
     try Data(f.name.utf8).write(to: dest.appendingPathComponent(".title"))
     let check = try ModelFile(dest.appendingPathComponent("model.model3.json"))
+    if let expected, check.id != expected { throw Failure("受信モデルが一致しません") }
     let avatar = try PoseEngine(check).avatar
     guard try Renderer(avatar).draw(avatar.base) != nil else { throw Failure("モデルを描画できません") }
     let final = library.appendingPathComponent(UUID().uuidString)
