@@ -7,7 +7,7 @@ settings:
   SWIFT_VERSION: '5.0'
   DEVELOPMENT_TEAM: P5X9736J6B
   CODE_SIGN_STYLE: Automatic
-  MARKETING_VERSION: 1.0
+  MARKETING_VERSION: '0.1.0'
   CURRENT_PROJECT_VERSION: 24
   ENABLE_USER_SCRIPT_SANDBOXING: YES
   HEADER_SEARCH_PATHS: $(SRCROOT)/Core
@@ -45,6 +45,7 @@ targets:
       path: Phone/Info.plist
       properties:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleDisplayName: PuriCamera
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
@@ -67,6 +68,7 @@ targets:
       path: Host/Info.plist
       properties:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleDisplayName: PuriCamera
         LSUIElement: true
         NSCameraUsageDescription: 仮想カメラへの出力を管理します。
@@ -90,6 +92,7 @@ targets:
       path: Camera/Info.plist
       properties:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundlePackageType: SYSX
         NSSystemExtensionUsageDescription: PuriCamera
         CMIOExtension:
