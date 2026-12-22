@@ -1,9 +1,29 @@
 import ARKit
+import CoreMotion
 import Network
 import SwiftUI
 
 final class Tracker: NSObject, ARSessionDelegate {
   let ar = ARSession()
+  private let motion = CMMotionManager()
+  private var rotation = RotationFilter()
+  var mounted: (String) -> Void = { _ in }
+  private var viewOrientation: UIInterfaceOrientation {
+    switch rotation.mount {
+    case .portrait: return .portrait
+    case .upsideDown: return .portraitUpsideDown
+    case .leftEdgeDown: return .landscapeRight
+    case .rightEdgeDown: return .landscapeLeft
+    }
+  }
+  private func trackRotation() {
+    guard let sample = motion.deviceMotion else { return }
+    let g = sample.gravity
+    if rotation.update(x: g.x, y: g.y, time: sample.timestamp) {
+      calibrate()
+      mounted(rotation.mount.rawValue)
+    }
+  }
   var listener: NWListener?
   var peers = [UUID: Link](), requests = [UUID: Packet]()
   var avatar: Avatar?
@@ -50,6 +70,8 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.accept(c)
       }
       l.start(queue: work)
+      motion.deviceMotionUpdateInterval = 1.0 / 30
+      motion.startDeviceMotionUpdates()
       ar.delegateQueue = work
       ar.delegate = self
       let config = ARFaceTrackingConfiguration()
@@ -112,6 +134,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     listener = nil
     tick?.cancel()
     tick = nil
+    motion.stopDeviceMotionUpdates()
     ar.pause()
     ar.delegate = nil
     for l in Array(peers.values) { l.close() }
@@ -138,7 +161,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     guard let a = anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked,
       let cam = session.currentFrame?.camera
     else { return }
-    let orientation = simd_quatf(cam.viewMatrix(for: .portrait) * a.transform)
+    let orientation = simd_quatf(cam.viewMatrix(for: viewOrientation) * a.transform)
     if samples < 30 {
       samples += 1
       neutral = simd_slerp(neutral ?? orientation, orientation, 1 / samples)
@@ -163,6 +186,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     seen = now()
   }
   func frame() {
+    trackRotation()
     let heat = ProcessInfo.processInfo.thermalState
     if heat == .critical {
       stop("端末が高温です")
@@ -249,10 +273,12 @@ final class PhoneState: ObservableObject {
   @Published var code = Pair.load()
   @Published var message = "停止中"
   @Published var running = false
+  @Published var mount = Mount.portrait.rawValue
   @Published var mode: Mode?
   let tracker = Tracker()
   init() {
     if code.isEmpty { code = Pair.generate() }
+    tracker.mounted = { [weak self] text in DispatchQueue.main.async { self?.mount = text } }
     tracker.publish = { [weak self] text, running, mode in
       DispatchQueue.main.async {
         self?.message = text
@@ -284,6 +310,7 @@ final class PhoneState: ObservableObject {
                 work.async { t.start(code) }
               }
             }
+            if state.running { LabeledContent("カメラの向き", value: state.mount) }
             Button("正面を再設定") {
               let t = state.tracker
               work.async { t.calibrate() }

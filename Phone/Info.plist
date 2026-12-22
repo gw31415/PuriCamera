@@ -28,11 +28,15 @@
 	<string>顔の動きを端末内で解析し、アバターに反映します。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ペアリングしたMacに表情またはアバター映像を送ります。</string>
+	<key>NSMotionUsageDescription</key>
+	<string>端末の縦横に合わせて顔の向きを補正します。</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 </dict>
 </plist>
