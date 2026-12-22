@@ -44,8 +44,8 @@ struct RoutePicker: View {
   var body: some View {
     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
       GridRow {
-        Text("描画先")
-        Picker("描画先", selection: $phone) {
+        Text("描画処理")
+        Picker("描画処理", selection: $phone) {
           Text("Mac").tag(false)
           Text("iPhone").tag(true)
         }
@@ -82,14 +82,26 @@ struct Monitor: View {
       }.clipShape(.rect(cornerRadius: 17))
   }
 }
+private struct BadgeImage: View {
+  let image: CGImage
+  var body: some View {
+    GeometryReader { area in
+      let side = min(area.size.width, area.size.height)
+      // Keep the lower 7/8 of both 16:9 renders in the same square viewport.
+      Image(decorative: image, scale: 1).resizable().scaledToFill()
+        .frame(width: side, height: side * 8 / 7)
+        .frame(width: side, height: side, alignment: .bottom)
+        .clipShape(Circle())
+    }
+  }
+}
+
 private struct BadgeFrame: View {
   @ObservedObject var display = Studio.shared.preview
   var body: some View {
     GeometryReader { area in
       if let image = display.image {
-        Image(decorative: image, scale: 1).resizable().scaledToFill()
-          .frame(width: area.size.width, height: area.size.height)
-          .clipShape(Circle())
+        BadgeImage(image: image)
       } else {
         Circle().fill(.black.opacity(0.6)).overlay { ProgressView().tint(.white) }
       }
@@ -114,19 +126,30 @@ struct InlineModel: View {
   }
   private var avatar: some View {
     ModelBadge(file: studio.selected)
+      .overlay { if showing { BadgeFrame() } }
+      .overlay(Circle().strokeBorder(.white, lineWidth: compact ? 2 : 3))
+      .compositingGroup()
+      .shadow(color: .blue.opacity(0.14), radius: 10, y: 4)
       .overlay {
-        if showing {
-          BadgeFrame().overlay(Circle().stroke(.white, lineWidth: 2))
-        }
-      }
-      .overlay(alignment: .bottomTrailing) {
         if available {
-          Image(systemName: showing ? "pause.fill" : "play.fill")
-            .font(compact ? .caption.bold() : .body.bold())
-            .foregroundStyle(.white)
-            .frame(width: compact ? 28 : 40, height: compact ? 28 : 40)
-            .background(showing ? Color.indigo : Color.blue, in: Circle())
-            .overlay(Circle().stroke(.white, lineWidth: 2))
+          GeometryReader { g in
+            let side = min(g.size.width, g.size.height)
+            let diameter = min(48, side * 0.29)
+            let center = side * 0.84
+            ZStack {
+              Circle().fill(Color.accentColor.gradient)
+              Image(systemName: showing ? "pause.fill" : "play.fill")
+                .font(.system(size: diameter * 0.4, weight: .semibold))
+                .foregroundStyle(.white)
+                .offset(x: showing ? 0 : diameter * 0.025)
+            }
+            .frame(width: diameter, height: diameter)
+            .overlay(Circle().strokeBorder(.white, lineWidth: diameter * 0.07))
+            .compositingGroup()
+            .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+            .position(x: center, y: center)
+            .accessibilityHidden(true)
+          }
         }
       }
   }
@@ -620,23 +643,21 @@ struct ModelBadge: View {
       ZStack {
         Circle().fill(.white.opacity(0.55))
         if let portrait {
-          Image(decorative: portrait, scale: 1).resizable().scaledToFill().frame(
-            width: g.size.width, height: g.size.height
-          ).clipShape(Circle())
+          BadgeImage(image: portrait)
         } else {
           Image(systemName: "person.fill").font(.largeTitle).foregroundStyle(.blue)
         }
-      }.overlay(Circle().stroke(.white, lineWidth: 3)).shadow(
-        color: .blue.opacity(0.15), radius: 14, y: 6)
+      }
     }.aspectRatio(1, contentMode: .fit)
       .task(id: file?.id) {
         portrait = nil
         guard let file else { return }
         let result = await Task.detached(priority: .utility) { () -> CGImage? in
-          guard let a = try? Avatar(file), let b = try? Renderer(a).draw(a.base) else { return nil }
+          guard let a = try? Avatar(file), let b = try? Renderer(a, preview: true).draw(a.base)
+          else { return nil }
           let image = CIImage(cvPixelBuffer: b)
           return CIContext().createCGImage(
-            image, from: CGRect(x: 325, y: 0, width: 630, height: 630))
+            image, from: image.extent)
         }.value
         if !Task.isCancelled { portrait = result }
       }
@@ -656,5 +677,5 @@ struct StudioAlert: ViewModifier {
   }
 }
 extension Mode {
-  var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "近接") }
+  var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "ワイヤレス") }
 }

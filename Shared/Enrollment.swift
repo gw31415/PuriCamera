@@ -6,7 +6,7 @@ import os
 
 enum Route: String, CaseIterable, Codable {
   case auto = "自動"
-  case wireless = "近接"
+  case wireless = "ワイヤレス"
   case wired = "USB"
   func useUSB(present: Bool, cooling: Bool) -> Bool {
     switch self {

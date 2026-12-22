@@ -540,7 +540,8 @@ struct Dashboard: View {
                   ? "配信中"
                   : state.tracking ? (state.mode == nil ? "追跡中" : "プレビュー中") : state.message)
           ).font(
-            .subheadline.bold())
+            .subheadline.bold()
+          ).lineLimit(1).minimumScaleFactor(0.75)
         }.padding(.horizontal, 13).frame(minHeight: 39).background(.regularMaterial, in: Capsule())
         Spacer()
         Button {
@@ -559,13 +560,12 @@ struct Dashboard: View {
         InlineModel(covered: page != nil).frame(maxHeight: expanded ? 208 : 304)
       }
       Spacer(minLength: 0)
-      if state.tracking {
-        HStack {
-          Label("顔追跡中", systemImage: "faceid")
-          Spacer()
-          Text(state.mount)
-        }.font(.caption.weight(.medium)).padding(9).background(.regularMaterial, in: Capsule())
-      }
+      HStack {
+        Label("顔追跡中", systemImage: "faceid")
+        Spacer()
+        Text(state.mount).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+      }.font(.caption.weight(.medium)).padding(9).background(.regularMaterial, in: Capsule())
+        .opacity(state.tracking ? 1 : 0).accessibilityHidden(!state.tracking)
     }.padding(.horizontal, 20).padding(.vertical, 10).frame(
       maxWidth: .infinity, maxHeight: .infinity)
   }

@@ -106,7 +106,7 @@ final class Session {
           // Do not reset the CMIO sink while falling back to nearby.
           lastSequence = 0
 
-          update("近接に切替中")
+          update("ワイヤレスに切替中")
         } else {
           stop(reason)
         }
