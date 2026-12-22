@@ -2,6 +2,10 @@
 
 個人開発用。TrueDepth対応iPhoneのARKit顔追跡から、MacのCore Media I/Oカメラへ720p/30fpsのアバター映像を送る。実写・マイク音声は転送しない。Macのアプリはメニューバーに常駐する。
 
+## 設計書
+
+[表情制御・音声連動の設計案（v0.2.0〜v0.3.0）](docs/expression-audio.md)
+
 ## ビルド
 
 Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMetalツールチェーンを想定。標準モデルは [Arch-chan](https://github.com/Speykious/arch-chan/tree/ed43dcf7e88d56f79d2e42fecb084bf6923f44e0/Live2D)（RavioliMavioli 作、Speykious 保存、CC0 1.0）。実行用データとライセンスを ArchChan/ に同梱している。
