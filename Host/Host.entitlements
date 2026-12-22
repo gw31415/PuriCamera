@@ -8,5 +8,7 @@
 	<array>
 		<string>P5X9736J6B.dev.amas.PuriCamera.shared</string>
 	</array>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
 </dict>
 </plist>

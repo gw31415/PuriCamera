@@ -1,0 +1,111 @@
+#!/bin/bash
+# Replay identical synthetic input through already built v0.1, v0.3 and current Mac modules.
+# Builds only the test executables, in a temporary directory that is removed on exit.
+set -eu
+
+usage() {
+  echo "usage: Scripts/check-replay [--render] [--bench SECONDS] V01_CHECKOUT V03_CHECKOUT" >&2
+  echo "  Checkouts are absolute paths. Each, and this repository, needs a Debug build in .build." >&2
+  echo "  --render  also compare 8 RGBA snapshots between v0.1 and current" >&2
+  echo "  --bench   also run the Metal benchmark on current for 1 to 3600 seconds" >&2
+  exit 2
+}
+die() {
+  echo "check-replay: $*" >&2
+  exit 1
+}
+
+render=0
+duration=
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --render) render=1 ;;
+    --bench)
+      [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,3}$ ]] || usage
+      (($2 <= 3600)) || usage
+      duration="$2"
+      shift
+      ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+  shift
+done
+[[ $# == 2 && "$1" == /* && "$2" == /* ]] || usage
+
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+v01="$1"
+v03="$2"
+model="$root/ArchChan/arch chan model0.model3.json"
+[[ -f "$model" ]] || die "missing model: $model"
+for base in "$v01" "$v03" "$root"; do
+  app="$base/.build/Build/Products/Debug/PuriCamera.app/Contents"
+  [[ -d "$base/Core" ]] || die "missing Core: $base"
+  [[ -f "$app/MacOS/PuriCamera.debug.dylib" && -f "$app/Resources/default.metallib" ]] ||
+    die "missing Debug build (ENABLE_DEBUG_DYLIB=YES ENABLE_TESTABILITY=YES): $base"
+done
+
+tmp="$(mktemp -d "$root/.build/check-replay.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# compile LABEL CHECKOUT SOURCE [swiftc options]; the executable is $tmp/LABEL/SOURCE.
+compile() {
+  local label="$1" base="$2" name="$3"
+  shift 3
+  local products="$base/.build/Build/Products/Debug"
+  local app="$products/PuriCamera.app/Contents"
+  mkdir -p "$tmp/$label"
+  # Each version loads the shader library next to its own executable.
+  ln -sfn "$app/Resources/default.metallib" "$tmp/$label/default.metallib"
+  xcrun swiftc ${1+"$@"} -swift-version 5 -I "$products" -I "$base/Core" \
+    -Xcc -DPSM_COMPAT_VERSION=0x05010000L -Xlinker -rpath -Xlinker "$app/MacOS" \
+    "$app/MacOS/PuriCamera.debug.dylib" "$root/Tools/Replay/$name.swift" -o "$tmp/$label/$name"
+}
+
+echo "Checking v0.1 replay"
+data="$tmp/data"
+mkdir "$data"
+compile v01 "$v01" record
+"$tmp/v01/record" "$model" "$data"
+compile current "$root" compare
+"$tmp/current/compare" "$model" "$data"
+
+echo "Checking v0.3 parity"
+compile v03 "$v03" parity
+"$tmp/v03/parity" "$model" "$data/frames.json" "$data/v03.json"
+compile current "$root" parity -D CHECK_V4
+"$tmp/current/parity" "$model" "$data/frames.json" "$data/current.json"
+python3 -I - "$data/v03.json" "$data/current.json" <<'PY'
+import json, sys
+a, b = [json.load(open(p)) for p in sys.argv[1:]]
+if len(a) != 5400 or len(b) != 5400 or any(len(v) != 32 for v in a + b):
+    sys.exit("check-replay: expected 5400 frames of 32 axes")
+d = [abs(x - y) for va, vb in zip(a, b) for x, y in zip(va, vb)]
+print("comparisons", len(d), "different", sum(x > 0 for x in d), "max delta", max(d))
+if not all(x < 1e-5 for x in d):
+    sys.exit("check-replay: v0.3 parity failed")
+PY
+
+if ((render)); then
+  echo "Checking render snapshots"
+  for label in v01 current; do
+    if [[ $label == v01 ]]; then base="$v01"; else base="$root"; fi
+    compile "$label" "$base" render
+    "$tmp/$label/render" "$model" "$data/values.json" "$tmp/$label/frame"
+  done
+  for preview in false true; do
+    for i in 0 100 189 227; do
+      cmp "$tmp/v01/frame-$preview-$i.png" "$tmp/current/frame-$preview-$i.png" ||
+        die "snapshot differs: preview=$preview frame=$i"
+    done
+  done
+  echo "8 snapshots identical"
+fi
+
+if [[ -n "$duration" ]]; then
+  echo "Benchmarking current for ${duration}s"
+  compile current "$root" bench
+  "$tmp/current/bench" "$model" "$data/frames.json" "$duration"
+fi

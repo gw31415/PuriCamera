@@ -68,14 +68,22 @@ struct Packet: Codable {
   var image: Data?
   var heat = 0
   var policy: Route?
+  var capabilities: Capabilities?
+  var input: WireInput?
+  var audioLease: Data?
+  /// modelStart: the receiver's copy the sender means to replace, as an attached-file manifest.
+  /// Empty or absent on a new install. Legacy peers cannot replace an existing copy.
+  var replacing: String?
 }
 final class Link {
   let c: NWConnection
   var packet: ((Packet) -> Void)?
   var closed: ((String) -> Void)?
   var opened: (() -> Void)?
-  private var sendingSample = false
-  private var newestSample: Packet?
+  /// Kinds that keep one packet in flight and only the newest one waiting, each on its own.
+  private static let latestOnly: Set<String> = ["sample", "audioFeatures"]
+  private var sending = Set<String>()
+  private var newest = [String: Packet]()
   var busy = false, dead = false
   var last = now()
   init(_ c: NWConnection) { self.c = c }
@@ -104,14 +112,15 @@ final class Link {
     f?(reason)
   }
   func send(_ p: Packet, sent: (() -> Void)? = nil) {
-    if p.kind == "sample" && sendingSample {
-      newestSample = p
+    if sending.contains(p.kind) {
+      newest[p.kind] = p
       return
     }
     guard !dead, let bytes = try? JSONEncoder().encode(p), bytes.count <= 4_194_304 else { return }
     var n = UInt32(bytes.count).bigEndian
-    let sample = p.kind == "sample"
-    if sample { sendingSample = true }
+    let kind = p.kind
+    let latest = Self.latestOnly.contains(kind)
+    if latest { sending.insert(kind) }
     let frame = p.kind == "frame"
     if frame {
       guard !busy else { return }
@@ -121,12 +130,9 @@ final class Link {
       content: withUnsafeBytes(of: &n) { Data($0) } + bytes,
       completion: .contentProcessed { [weak self] error in
         if frame { self?.busy = false }
-        if sample, let self {
-          self.sendingSample = false
-          if let next = self.newestSample, error == nil {
-            self.newestSample = nil
-            self.send(next)
-          }
+        if latest, let self {
+          self.sending.remove(kind)
+          if error == nil, let next = self.newest.removeValue(forKey: kind) { self.send(next) }
         }
         if let error { self?.close(error.localizedDescription) } else { sent?() }
       })

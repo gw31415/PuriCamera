@@ -29,6 +29,8 @@ final class Dynamics {
   struct File: Decodable { let PhysicsSettings: [Chain] }
   typealias V = SIMD2<Float>
   let chains: [Chain]
+  /// Parameters the chains write. Idle motions leave them to the simulation.
+  var outputs: Set<String> { Set(chains.flatMap { $0.Output }.map(\.Destination.Id)) }
   var positions = [[V]](), velocity = [[V]]()
   init(_ file: ModelFile) throws {
     guard let url = file.physics else {
@@ -47,13 +49,17 @@ final class Dynamics {
       velocity.append(Array(repeating: .zero, count: c.Vertices.count))
     }
   }
-  func apply(_ values: inout [String: Float], _ avatar: Avatar) {
+  /// `fixed` holds the manual fixed values of this model. They replace the chain inputs
+  /// and keep the chain from writing their parameters (§3 step 7).
+  func apply(_ values: inout [String: Float], _ avatar: Avatar, fixed: [String: Float] = [:]) {
     for (i, c) in chains.enumerated() {
       var x: Float = 0
       var angle: Float = 0
       for m in c.Input {
         guard let j = avatar.ids[m.Source.Id] else { continue }
-        let value = values[m.Source.Id] ?? avatar.base[j]
+        // A non-finite sample would poison the chain for every later frame, so it is skipped.
+        let value = fixed[m.Source.Id] ?? values[m.Source.Id] ?? avatar.base[j]
+        guard value.isFinite else { continue }
         let maxValue = csmGetParameterMaximumValues(avatar.model)[j]
         let minValue = csmGetParameterMinimumValues(avatar.model)[j]
         let mid = (maxValue + minValue) / 2
@@ -77,11 +83,11 @@ final class Dynamics {
       }
       for out in c.Output {
         let j = out.VertexIndex
-        guard j > 0, j < positions[i].count else { continue }
+        let id = out.Destination.Id
+        guard j > 0, j < positions[i].count, fixed[id] == nil else { continue }
         let a = j == 1 ? gravity : positions[i][j - 1] - positions[i][j - 2]
         let b = positions[i][j] - positions[i][j - 1]
         let theta = atan2(a.x * b.y - a.y * b.x, simd_dot(a, b))
-        let id = out.Destination.Id
         let old = values[id] ?? 0
         values[id] = old + (theta * out.Scale * (out.Reflect ? -1 : 1) - old) * out.Weight * 0.01
       }

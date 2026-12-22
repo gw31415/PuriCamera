@@ -1,0 +1,33 @@
+#!/bin/bash
+# Build the real Mac module once, then run each suite against that exact product.
+# Tests never launch the app. Each executable uses its own process and test fixtures.
+set -eu
+cd "$(dirname "$0")/.."
+build="$PWD/.build"
+xcodegen generate
+xcodebuild -quiet -project PuriCamera.xcodeproj -scheme PuriCamera \
+  -configuration Debug -destination 'generic/platform=macOS' -derivedDataPath "$build" \
+  -jobs 3 \
+  CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=YES ENABLE_TESTABILITY=YES build
+
+products="$build/Build/Products/Debug"
+app="$products/PuriCamera.app/Contents"
+out="$PWD/.build/check-shared"
+mkdir -p "$out"
+ln -sfn "$app/Resources/default.metallib" "$out/default.metallib"
+ln -sfn "$PWD/ArchChan" "$out/ArchChan"
+
+if [[ $# == 0 ]]; then
+  set -- Input Model Expression Audio Microphone Adaptation Inference Fusion Rig Transport
+fi
+for suite in "$@"; do
+  [[ "$suite" =~ ^[A-Za-z]+$ && -f "Tools/${suite}Check/main.swift" ]] || {
+    echo "Unknown suite: $suite" >&2
+    exit 2
+  }
+  echo "Checking $suite"
+  xcrun swiftc -swift-version 5 -I "$products" -I Core \
+    -Xcc -DPSM_COMPAT_VERSION=0x05010000L -Xlinker -rpath -Xlinker "$app/MacOS" \
+    "$app/MacOS/PuriCamera.debug.dylib" "Tools/${suite}Check/"*.swift -o "$out/$suite"
+  "$out/$suite"
+done

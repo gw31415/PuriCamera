@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .build
+xcrun swiftc -module-cache-path .build/modules Phone/Tracking.swift Tools/TrackingCheck/main.swift -o .build/check-tracking
+.build/check-tracking
