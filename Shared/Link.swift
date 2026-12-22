@@ -67,6 +67,7 @@ struct Packet: Codable {
   var values: [Float] = []
   var image: Data?
   var heat = 0
+  var policy: Route?
 }
 final class Link {
   let c: NWConnection
@@ -100,7 +101,7 @@ final class Link {
     opened = nil
     f?(reason)
   }
-  func send(_ p: Packet) {
+  func send(_ p: Packet, sent: (() -> Void)? = nil) {
     guard !dead, let bytes = try? JSONEncoder().encode(p), bytes.count <= 4_194_304 else { return }
     var n = UInt32(bytes.count).bigEndian
     let frame = p.kind == "frame"
@@ -112,7 +113,7 @@ final class Link {
       content: withUnsafeBytes(of: &n) { Data($0) } + bytes,
       completion: .contentProcessed { [weak self] error in
         if frame { self?.busy = false }
-        if let error { self?.close(error.localizedDescription) }
+        if let error { self?.close(error.localizedDescription) } else { sent?() }
       })
   }
   private func read(_ size: Int, _ header: Bool) {

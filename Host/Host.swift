@@ -7,6 +7,8 @@ extension Mode {
   var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "近接") }
 }
 final class Path {
+  var usbID = "", idleStart = false
+  var sentPolicy: Route?
   let id = UUID(), mode: Mode, started = now()
   var link: Link?, browser: NWBrowser?, proxy: Process?
   var options = [NWEndpoint](), attempted = Set<NWEndpoint>()
@@ -26,6 +28,11 @@ final class Path {
   deinit { close() }
 }
 final class Session {
+  var watchdog: DispatchSourceTimer?
+  var policy = Route.auto, desiredPhone = false
+  var nextAttempt = 0.0, cooldown = 0.0, failures = 0, usbIndex = 0
+  var connected = [String]()
+  var preference: (Route, Bool) -> Void = { _, _ in }
   var active: Path?, candidate: Path?, avatar: Avatar?
   var code = "", udid = ""
   let camera = CameraOut()
@@ -63,6 +70,8 @@ final class Session {
     update(s)
   }
   func fail(_ r: Path, _ reason: String) {
+    guard candidate === r || active === r else { return }
+    retry(r)
     if candidate === r {
       if r.waiting != nil {
         camera.stop()
@@ -82,27 +91,40 @@ final class Session {
       candidate = nil
       r.close()
       active?.ack = false
-      if active == nil { stop(reason) } else { update(reason) }
+      if active == nil || (policy != .auto && active?.mode.usb != r.mode.usb) {
+        stop(reason)
+      } else {
+        update(reason)
+      }
     } else if active === r {
       active = nil
       r.close()
-      if candidate == nil { stop(reason) } else { update("再接続中") }
+      if candidate == nil {
+        if watchdog != nil && policy == .auto && r.mode.usb {
+          // Do not reset the CMIO sink while falling back to nearby.
+          lastSequence = 0
+          nextAttempt = 0
+          update("近接に切替中")
+        } else {
+          stop(reason)
+        }
+      } else {
+        update("再接続中")
+      }
     }
   }
   func prepare(_ m: Mode) {
     guard candidate == nil, active?.mode != m else { return }
-    if paused {
-      active?.link?.send(Packet(kind: "resume"))
-      paused = false
-    }
+
     idleSince = 0
     let r = Path(m)
     candidate = r
     update("準備中　" + m.label)
     do {
-      try Pair.save(code)
+
       if avatar == nil { avatar = try Avatar() }
       try camera.start()
+      r.usbID = udid
       if timer == nil {
         let t = DispatchSource.makeTimerSource(queue: work)
         timer = t
@@ -136,7 +158,7 @@ final class Session {
         r.browser = browser
         browser.browseResultsChangedHandler = { [weak self, weak r] results, _ in
           guard let self, let r, self.candidate === r else { return }
-          r.options = results.map { $0.endpoint }
+          r.options = results.map { $0.endpoint }.filter { !Enrollment.pairing($0) }
           self.attempt(r)
         }
         browser.start(queue: work)
@@ -157,7 +179,12 @@ final class Session {
     r.link = l
     l.opened = { [weak self, weak r] in
       guard let self, let r, let a = self.avatar else { return }
-      r.link?.send(Packet(kind: "prepare", id: r.id, mode: r.mode, hash: a.fingerprint))
+      r.idleStart = self.camera.idle
+      r.sentPolicy = self.policy
+      r.link?.send(
+        Packet(
+          kind: "prepare", id: r.id, mode: r.mode, hash: a.fingerprint, seq: r.idleStart ? 1 : 0,
+          policy: self.policy))
     }
     l.closed = { [weak self, weak r, weak l] s in
       guard let self, let r, r.link === l else { return }
@@ -178,7 +205,9 @@ final class Session {
   func poll() {
     let t = now()
     if let r = candidate {
-      if let w = r.waiting {
+      if r.idleStart && r.ack {
+        commit(r)
+      } else if let w = r.waiting {
         if camera.ack >= w {
           if r.ack {
             commit(r)
@@ -191,8 +220,8 @@ final class Session {
         } else if t - r.since > 0.22 {
           fail(r, "拡張から応答がありません")
         }
-      } else if t - r.started > (active?.mode.usb == r.mode.usb ? 3 : 10) {
-        fail(r, "切替タイムアウト")
+      } else if t - r.started > (r.mode.usb ? 3 : 5) {
+        fail(r, active == nil ? "iPhoneの接続待ち" : "切替タイムアウト")
       }
     }
     if t - lastPing > 0.5 {
@@ -222,7 +251,7 @@ final class Session {
             lastArrival = t
           }
           if t - a.lastFrame > 3 || t - lastArrival > 3 {
-            stop("映像またはカメラ拡張からの応答が途切れました")
+            fail(a, "映像またはカメラ拡張からの応答が途切れました")
             return
           }
         }
@@ -237,12 +266,15 @@ final class Session {
     guard r === candidate, r.link?.dead == false else { return }
     let old = active
     active = r
+    paused = r.idleStart
+    failures = 0
+    nextAttempt = 0
     candidate = nil
     lastSequence = r.sequence
     lastArrival = now()
     r.waiting = nil
     old?.close()
-    update("配信中")
+    update(paused ? "カメラの使用待ち" : "配信中")
   }
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
@@ -255,8 +287,14 @@ final class Session {
       report(p, r)
       return
     }
+    if p.kind == "ready", r === candidate, r.idleStart {
+      r.link?.send(Packet(kind: "commit", id: r.id))
+      return
+    }
     if p.kind == "request", r === active {
-      prepare(p.mode)
+      let route = p.policy ?? policy
+      preference(route, p.mode.phone)
+      configure(route, phone: p.mode.phone)
       return
     }
     if p.kind == "ack" {
@@ -267,7 +305,7 @@ final class Session {
       fail(r, "iPhoneの映像変換に失敗しました")
       return
     }
-    guard p.kind == "frame", p.seq > r.sequence, !paused else { return }
+    guard p.kind == "frame", p.seq > r.sequence, !paused || r === candidate else { return }
     r.lastFrame = now()
     if candidate?.waiting != nil { return }
     if r.drawing {
@@ -301,7 +339,7 @@ final class Session {
     }
   }
   func deliver(_ image: CVPixelBuffer, _ n: UInt64, _ r: Path) {
-    guard !paused, candidate?.waiting == nil else { return }
+    guard !paused || r === candidate, candidate?.waiting == nil else { return }
     if r === candidate {
       if r.hold == 0 { r.hold = now() }
       guard n >= lastSequence else { return }
@@ -324,14 +362,43 @@ final class Session {
 final class HostState: ObservableObject {
   static let shared = HostState()
   let engine = Session(), activation = Activation()
-  @Published var mode = Mode()
+  @Published var route =
+    Route(rawValue: UserDefaults.standard.string(forKey: "route") ?? "") ?? .auto
+  @Published var phone = UserDefaults.standard.bool(forKey: "phoneRender")
+  @Published var enabled = false
+  @Published var registering = false
+  private var resumeAfterCancel = false
+  let flow = Enrollment()
   @Published var current: Mode?
   @Published var busy = false
   @Published var stats = ""
   @Published var message = "停止中"
   @Published var code = Pair.load()
-  @Published var udid = ""
+
   init() {
+    flow.beginRegistration = { [weak self] in
+      guard let self else { return }
+      self.registering = true
+      self.resumeAfterCancel = self.enabled
+      self.stop()
+    }
+    flow.cancelled = { [weak self] in
+      guard let self else { return }
+      self.registering = false
+      if self.resumeAfterCancel { self.start() }
+    }
+    flow.finished = { [weak self] key in
+      guard let self else { return }
+      self.registering = false
+      self.code = key
+      self.start()
+    }
+    engine.preference = { [weak self] route, phone in
+      DispatchQueue.main.async {
+        self?.route = route
+        self?.phone = phone
+      }
+    }
     engine.metrics = { [weak self] text in DispatchQueue.main.async { self?.stats = text } }
     activation.note = { [weak self] s in
       self?.message = s
@@ -344,37 +411,45 @@ final class HostState: ObservableObject {
         if self?.current != m { self?.stats = "" }
         self?.current = m
         self?.busy = b
-        if let m, !b { self?.mode = m }
+
       }
     }
   }
-  func apply(_ m: Mode) {
+  func start() {
+    guard !code.isEmpty, !enabled else { return }
+    enabled = true
     let e = engine
-    let k = code.trimmingCharacters(in: .whitespacesAndNewlines)
-    let u = udid
-    busy = true
+    let k = code
+    let r = route
+    let f = phone
     work.async {
-      e.code = k
-      e.udid = u
-      e.prepare(m)
+      e.startAuto(k)
+      e.configure(r, phone: f)
     }
   }
-  func stop() {
+  func change(_ r: Route, _ f: Bool) {
+    route = r
+    phone = f
     let e = engine
-    work.async { e.stop("停止中") }
+    work.async { e.configure(r, phone: f) }
+  }
+  func stop() {
+    enabled = false
+    let e = engine
+    work.async { e.disable() }
+  }
+  func forget() {
+    stop()
+    do {
+      try Pair.remove()
+      code = ""
+    } catch { flow.note = error.localizedDescription }
   }
 }
 final class LaunchDelegate: NSObject, NSApplicationDelegate {
   let activation = Activation()
   func applicationDidFinishLaunching(_ notification: Notification) {
-    if CommandLine.arguments.contains("--connect-nearby") {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-        let s = HostState.shared
-        if !s.busy && s.current == nil && !s.code.isEmpty {
-          s.apply(Mode(phone: CommandLine.arguments.contains("--render-phone")))
-        }
-      }
-    }
+    HostState.shared.start()
     if CommandLine.arguments.contains("--activate-camera") {
       activation.note = { Logger().notice("Puri status \($0,privacy:.public)") }
       activation.install()
@@ -390,36 +465,33 @@ final class LaunchDelegate: NSObject, NSApplicationDelegate {
         Text("PuriCamera").font(.title2.bold())
         Text(state.current?.label ?? "未接続").font(.headline)
         if !state.stats.isEmpty { Text(state.stats).font(.caption.monospacedDigit()) }
-        Text(state.message).foregroundStyle(.secondary)
-        if state.current == nil {
-          SecureField("iPhoneのペアリングコード", text: $state.code)
-          TextField("USB端末のUDID（任意）", text: $state.udid)
-        }
-        Group {
-          Picker("描画", selection: $state.mode.phone) {
+        Text(state.registering ? "ペアリング中" : state.message).foregroundStyle(.secondary)
+        if !state.code.isEmpty && !state.registering {
+          Picker(
+            "描画", selection: Binding(get: { state.phone }, set: { state.change(state.route, $0) })
+          ) {
             Text("Mac").tag(false)
             Text("iPhone").tag(true)
+          }.pickerStyle(.segmented)
+          Picker(
+            "接続", selection: Binding(get: { state.route }, set: { state.change($0, state.phone) })
+          ) {
+            ForEach(Route.allCases, id: \.self) { r in Text(r.rawValue).tag(r) }
+          }.pickerStyle(.segmented)
+          if state.enabled {
+            Button("停止") { state.stop() }
+          } else {
+            Button("自動接続を再開") { state.start() }
           }
-          Picker("接続", selection: $state.mode.usb) {
-            Text("近接").tag(false)
-            Text("USB").tag(true)
-          }
-        }.pickerStyle(.segmented).disabled(state.busy)
-          .onChange(of: state.mode) { _, m in
-            if let a = state.current, a != m, !state.busy { state.apply(m) }
-          }
-        if state.current == nil && !state.busy {
-          Button("接続") { state.apply(state.mode) }.buttonStyle(.borderedProminent)
-        } else {
-          Button("停止") { state.stop() }
         }
+        PairControls(flow: state.flow, saved: state.code, forget: state.forget)
         Divider()
         HStack {
           Button("カメラ拡張を有効化") { state.activation.install() }
           Spacer()
           Button("終了") {
             let e = state.engine
-            work.sync { e.stop("終了") }
+            work.sync { e.disable() }
             NSApp.terminate(nil)
           }
         }
