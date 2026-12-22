@@ -48,6 +48,13 @@ final class FloatingPreview: NSObject, NSWindowDelegate, ObservableObject {
       panel.standardWindowButton(kind)?.isHidden = !visible
     }
   }
+  func toggle() {
+    if panel.isVisible && !panel.isMiniaturized {
+      panel.close()
+    } else {
+      show()
+    }
+  }
   func show() {
     open = true
     if panel.isMiniaturized { panel.deminiaturize(nil) }

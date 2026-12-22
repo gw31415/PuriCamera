@@ -194,10 +194,10 @@ struct InlineModel: View {
       #if os(macOS)
         HStack(spacing: 12) {
           Button {
-            FloatingPreview.shared.show()
+            FloatingPreview.shared.toggle()
           } label: {
             avatar.frame(width: 148, height: 148).contentShape(Circle())
-          }.buttonStyle(.plain).accessibilityLabel("プレビューウインドウを開く").help("最前面にプレビューを表示")
+          }.buttonStyle(.plain).accessibilityLabel("プレビューウインドウを開閉").help("プレビューウインドウを開閉")
             .overlay(alignment: .bottomTrailing) {
               if available {
                 Button {
