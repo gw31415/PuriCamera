@@ -4,7 +4,7 @@
 
 ## 設計書
 
-[表情制御・音声連動の設計案（v0.2.0〜v0.3.0）](docs/expression-audio.md)
+[表情制御・音声連動・端末内推論の設計案（v0.2.0〜v0.4.0）](docs/expression-audio.md)
 
 ## ビルド
 
