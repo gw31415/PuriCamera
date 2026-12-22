@@ -40,7 +40,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         if t - self.lastLabel >= 0.15 {
           self.lastLabel = t
           let degrees = self.rotation.angle.remainder(dividingBy: 2 * .pi) * 180 / .pi
-          self.mounted(String(format: "%.0f°", degrees) + (self.rotation.gyroOnly ? " · ジャイロ" : ""))
+          self.mounted(String(format: "%.0f°", degrees) + (self.rotation.gyroOnly ? " · 水平" : ""))
         }
       }
     }
@@ -301,6 +301,8 @@ final class Tracker: NSObject, ARSessionDelegate {
     let cam = frame.camera
     let portrait = cam.viewMatrix(for: .portrait)
     let quarter = simd_quatf(cam.viewMatrix(for: .landscapeRight) * portrait.inverse)
+    let poseInPortrait = simd_quatf(portrait * a.transform)
+    rotation.alignIfFlat(poseInPortrait, quarterTurn: quarter, time: frame.timestamp)
     let roll = rotation.angle(at: frame.timestamp)
     if roll == nil && motion.isDeviceMotionActive && (samples == 0 || calibrationID != nil)
       && frame.timestamp - motionStart < 0.5
@@ -308,7 +310,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       return
     }
     let orientation = RotationFilter.corrected(
-      simd_quatf(portrait * a.transform), quarterTurn: quarter, roll: roll ?? 0)
+      poseInPortrait, quarterTurn: quarter, roll: roll ?? 0)
     if calibrationID != nil {
       count += 1
       candidate = simd_slerp(candidate ?? orientation, orientation, 1 / Float(count))

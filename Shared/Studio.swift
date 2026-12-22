@@ -158,6 +158,9 @@ final class Studio: ObservableObject {
       self.peer = ids
       self.connected = linked
       self.parameters = rows
+      #if os(macOS)
+        FloatingPreview.shared.sync()
+      #endif
       self.pending = false
     }
   }

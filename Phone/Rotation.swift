@@ -8,31 +8,44 @@ struct RotationFilter {
   private var history: [Point] = []
   private(set) var angle = 0.0
   private(set) var gyroOnly = false
+  private var needsHeading = true
+  mutating func alignIfFlat(_ pose: simd_quatf, quarterTurn: simd_quatf, time: Double) {
+    guard needsHeading, gyroOnly, let roll = angle(at: time) else { return }
+    let axis = simd_float3x3(pose).columns.0
+    guard hypot(axis.x, axis.y) > 0.5 else { return }
+    let direction = quarterTurn.imag.z * quarterTurn.real < 0 ? -1.0 : 1.0
+    let delta = -Double(atan2(axis.y, axis.x)) * direction - roll
+    angle += delta
+    history = history.map { Point(t: $0.t, angle: $0.angle + delta, rate: $0.rate) }
+    needsHeading = false
+  }
 
   mutating func update(x: Double, y: Double, rate: Double, time: Double) {
     guard x.isFinite, y.isFinite, rate.isFinite, time.isFinite else { return }
     let strength = hypot(x, y)
+    gyroOnly = strength < (history.isEmpty || gyroOnly ? 0.27 : 0.18)
+    if !gyroOnly { needsHeading = false }
+    let speed = gyroOnly && abs(rate) < 0.003 ? 0 : rate
     let gravity = atan2(-x, -y)
     if let last = history.last {
       let dt = time - last.t
       guard dt > 0 else { return }
       if dt <= 0.15 {
-        angle += 0.5 * (last.rate + rate) * dt
+        angle += 0.5 * (last.rate + speed) * dt
       } else {
         history.removeAll(keepingCapacity: true)
       }
       let error = atan2(sin(gravity - angle), cos(gravity - angle))
-      let weight = min(1, max(0, (strength - 0.12) / 0.38))
+      let weight = gyroOnly ? 0 : min(1, max(0, (strength - 0.18) / 0.32))
       // Blend back gradually after a flat placement. Gravity cannot
       // distinguish headings when the display is facing straight up.
       let gain = 1 - exp(-min(0.05, dt) * weight * weight / 0.065)
       let limit = 4.0 * min(dt, 0.05)
       angle += min(limit, max(-limit, error * gain))
-    } else if strength > 0.12 {
+    } else if !gyroOnly {
       angle = gravity
     }
-    gyroOnly = strength <= 0.12
-    history.append(Point(t: time, angle: angle, rate: rate))
+    history.append(Point(t: time, angle: angle, rate: speed))
     if history.count > 64 { history.removeFirst(history.count - 64) }
   }
 

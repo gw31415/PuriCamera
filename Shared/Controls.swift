@@ -79,7 +79,10 @@ struct Monitor: View {
           ).padding(7).background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
             .padding(8)
         }
-      }.clipShape(.rect(cornerRadius: 17))
+      }
+      #if os(iOS)
+        .clipShape(.rect(cornerRadius: 17))
+      #endif
   }
 }
 private struct BadgeImage: View {
@@ -122,7 +125,11 @@ struct InlineModel: View {
   private var available: Bool { studio.connected && studio.editorOwner == nil && !covered }
   private var showing: Bool { playing && available && visible && previewVisible(phase) }
   private func sync() {
-    studio.watch(token, showing ? studio.selection : nil)
+    #if os(macOS)
+      FloatingPreview.shared.inline(showing)
+    #else
+      studio.watch(token, showing ? studio.selection : nil)
+    #endif
   }
   private var avatar: some View {
     ModelBadge(file: studio.selected)
@@ -169,19 +176,46 @@ struct InlineModel: View {
     }
   }
   var body: some View {
-    Button {
-      playing.toggle()
-    } label: {
-      let layout =
-        compact ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 14))
-      layout {
-        avatar.frame(maxWidth: compact ? 104 : .infinity, maxHeight: compact ? 104 : .infinity)
-        caption
-      }.contentShape(Rectangle())
+    Group {
+      #if os(macOS)
+        HStack(spacing: 16) {
+          Button {
+            FloatingPreview.shared.show()
+          } label: {
+            avatar.frame(width: 104, height: 104).contentShape(Circle())
+          }.accessibilityLabel("プレビューウインドウを開く").help("最前面にプレビューを表示")
+            .overlay(alignment: .bottomTrailing) {
+              if available {
+                Button {
+                  playing.toggle()
+                } label: {
+                  Color.clear.frame(width: 34, height: 34).contentShape(Circle())
+                }.accessibilityLabel(showing ? "プレビューを停止" : "ライブプレビュー")
+              }
+            }
+          Button {
+            playing.toggle()
+          } label: {
+            caption
+          }.disabled(!available)
+        }
+        .buttonStyle(.plain)
+      #else
+        Button {
+          playing.toggle()
+        } label: {
+          let layout =
+            compact ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 14))
+          layout {
+            avatar.frame(maxWidth: compact ? 104 : .infinity, maxHeight: compact ? 104 : .infinity)
+            caption
+          }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!available)
+        .accessibilityValue(showing ? "プレビュー中" : "停止中")
+      #endif
     }
-    .buttonStyle(.plain)
-    .disabled(!available)
-    .accessibilityValue(showing ? "プレビュー中" : "停止中")
     .onAppear {
       visible = true
       sync()
@@ -189,7 +223,7 @@ struct InlineModel: View {
     .onDisappear {
       visible = false
       playing = false
-      studio.watch(token, nil)
+      sync()
     }
     .onChange(of: showing) { _, _ in sync() }
     .onChange(of: studio.connected) { _, connected in if !connected { playing = false } }
@@ -200,7 +234,7 @@ struct InlineModel: View {
           visible = shown
           if !shown {
             playing = false
-            studio.watch(token, nil)
+            sync()
           }
         })
     #endif
@@ -308,23 +342,38 @@ struct Editor: View {
     return p
   }
   var stale: Bool { studio.selection.revision != start.revision }
-  func refresh() {
-    guard previewVisible(phase), !stale, studio.connected else {
-      studio.watch(token, nil)
-      return
-    }
-    if valid || before { studio.watch(token, before ? start : draft) }
+  func refresh(reveal: Bool = false) {
+    #if os(macOS)
+      FloatingPreview.shared.edit(
+        token, stale ? nil : before || !valid ? start : draft, key: key, reveal: reveal)
+    #else
+      guard previewVisible(phase), !stale, studio.connected else {
+        studio.watch(token, nil)
+        return
+      }
+      if valid || before { studio.watch(token, before ? start : draft) }
+    #endif
   }
   var preview: some View {
     VStack(spacing: 8) {
       if studio.connected && !stale {
-        Monitor(key: key)
-          .overlay(alignment: .topLeading) {
+        #if os(macOS)
+          HStack {
+            Button("プレビューを表示", systemImage: "macwindow") { refresh(reveal: true) }
             Button(before ? "調整中に戻る" : "適用前と比較") {
               before.toggle()
-              refresh()
-            }.buttonStyle(.borderedProminent).controlSize(.small).padding(9)
+              refresh(reveal: true)
+            }
           }
+        #else
+          Monitor(key: key)
+            .overlay(alignment: .topLeading) {
+              Button(before ? "調整中に戻る" : "適用前と比較") {
+                before.toggle()
+                refresh()
+              }.buttonStyle(.borderedProminent).controlSize(.small).padding(9)
+            }
+        #endif
         Text(
           before
             ? "適用前を表示中"
@@ -412,36 +461,51 @@ struct Editor: View {
     #endif
   }
   var body: some View {
-    GeometryReader { geo in
-      let wide = geo.size.width > geo.size.height
-      if wide {
-        HStack(spacing: 0) {
-          preview.padding().frame(width: geo.size.width * 0.47)
-          VStack(spacing: 0) {
-            form
-            actions
-          }
-        }
-      } else {
+    Group {
+      #if os(macOS)
         VStack(spacing: 0) {
-          preview.frame(maxHeight: min(geo.size.height * 0.38, 260)).padding(.horizontal).padding(
-            .top)
+          preview.padding()
           form
           actions
         }
-      }
+      #else
+        GeometryReader { geo in
+          let wide = geo.size.width > geo.size.height
+          if wide {
+            HStack(spacing: 0) {
+              preview.padding().frame(width: geo.size.width * 0.47)
+              VStack(spacing: 0) {
+                form
+                actions
+              }
+            }
+          } else {
+            VStack(spacing: 0) {
+              preview.frame(maxHeight: min(geo.size.height * 0.38, 260)).padding(.horizontal)
+                .padding(
+                  .top)
+              form
+              actions
+            }
+          }
+        }
+      #endif
     }
     .navigationTitle(channel?.name ?? parameter?.name ?? "調整")
     .onAppear {
       studio.editorOwner = token
-      refresh()
+      refresh(reveal: true)
     }.onDisappear {
-      studio.watch(token, nil)
+      #if os(macOS)
+        FloatingPreview.shared.finish(token)
+      #else
+        studio.watch(token, nil)
+      #endif
       if studio.editorOwner == token { studio.editorOwner = nil }
     }
     .onChange(of: value) { _, _ in
       before = false
-      refresh()
+      refresh(reveal: true)
     }
     .onChange(of: studio.connected) { _, _ in refresh() }
     .onChange(of: phase) { _, _ in refresh() }
@@ -564,6 +628,9 @@ struct ParameterList: View {
     }.confirmationDialog("このモデルの調整をリセットしますか？", isPresented: $confirm) {
       Button("リセット", role: .destructive) {
         var p = studio.selection
+        #if os(macOS)
+          FloatingPreview.shared.show()
+        #endif
         p.params[p.model] = nil
         studio.apply(p)
       }
