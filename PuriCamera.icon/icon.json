@@ -1,59 +1,23 @@
 {
   "fill": {
-    "solid": "srgb:0.27,0.32,0.94,1.0"
+    "solid": "srgb:0.29804,0.33725,0.90196,1.00000"
   },
   "groups": [
-    {
-      "name": "Expression",
-      "layers": [
-        {
-          "image-name": "Expression.svg",
-          "glass": false,
-          "name": "Expression"
-        }
-      ],
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.16
-      }
-    },
-    {
-      "name": "Lens",
-      "layers": [
-        {
-          "image-name": "Lens.svg",
-          "glass": false,
-          "name": "Lens"
-        }
-      ],
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.22
-      }
-    },
     {
       "name": "Camera",
       "layers": [
         {
-          "image-name": "Camera.svg",
-          "glass": true,
-          "name": "Camera"
-        }
-      ],
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.38
-      }
-    },
-    {
-      "name": "Backdrop",
-      "layers": [
+          "image-name": "Face.svg",
+          "name": "Face",
+          "glass": false
+        },
         {
-          "image-name": "Backdrop.svg",
-          "glass": false,
-          "name": "Backdrop"
+          "image-name": "Camera.svg",
+          "name": "Camera",
+          "glass": false
         }
       ],
+      "specular": false,
       "shadow": {
         "kind": "none",
         "opacity": 0
