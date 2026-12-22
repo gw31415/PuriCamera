@@ -13,7 +13,7 @@ Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMeta
 
 ## 後日の実機確認手順（未実施）
 
-1. PuriCameraPhoneを実機にインストール。PuriCamera.appをApplicationsに配置して起動し、メニューからカメラ拡張を有効化する。システム設定で許可する。署名とTeamの一致が必要。
+1. PuriCameraPhoneを実機にインストール。PuriCamera.appを /Applications に配置して起動し、メニューからカメラ拡張を有効化する。システム設定で許可する。署名とTeamの一致が必要。
 2. iPhoneで追跡を開始。正面を向き、必要に応じて正面を再設定する。iPhoneのコードをMacへ入力する。コードは共有秘密なので第三者に渡さない。コード再発行後は新しいコードで追跡を開始し、Macにも入力し直す。
 3. Macで接続し会議アプリからPuriCameraを選ぶ。USBはデータ対応ケーブルと信頼済みMacを使う。複数の端末がある場合は接続前にUDIDを指定する。近接はWi-Fi LANまたはピア間Wi-Fiを許容する。
 4. Mac描画・近接から順にiPhone描画・近接、iPhone描画・USB、Mac描画・USBへ変更し、逆順も確認する。アプリでの再選択、映像の向き、マスク、口・左右の目、揺れ、暗転、切替時間を記録する。

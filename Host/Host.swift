@@ -331,9 +331,10 @@ final class HostState: ObservableObject {
   @Published var udid = ""
   init() {
     engine.metrics = { [weak self] text in DispatchQueue.main.async { self?.stats = text } }
-    activation.note = { [weak self] s in self?.message = s }
+    activation.note = { [weak self] s in self?.message = s; NSLog("Puri status %@", s) }
     engine.signal = { [weak self] s, m, b in
       DispatchQueue.main.async {
+        NSLog("Puri status %@", s)
         self?.message = s
         if self?.current != m { self?.stats = "" }
         self?.current = m
@@ -358,7 +359,17 @@ final class HostState: ObservableObject {
     work.async { e.stop("停止中") }
   }
 }
+final class LaunchDelegate: NSObject, NSApplicationDelegate {
+  let activation = Activation()
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    if CommandLine.arguments.contains("--activate-camera") {
+      activation.note = { NSLog("Puri status %@", $0) }
+      activation.install()
+    }
+  }
+}
 @main struct HostApp: App {
+  @NSApplicationDelegateAdaptor(LaunchDelegate.self) var delegate
   @StateObject var state = HostState()
   var body: some Scene {
     MenuBarExtra("PuriCamera", systemImage: state.current == nil ? "video" : "video.fill") {
