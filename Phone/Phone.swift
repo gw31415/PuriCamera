@@ -117,7 +117,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   func syncCamera() {
     let wanted =
       listener != nil
-      && (committed != nil || calibrationID != nil || Studio.shared.localWatching
+      && (calibrationID != nil || Studio.shared.localWatching
         || Studio.shared.remoteWatching
         || requests.keys.contains { !paused.contains($0) })
     guard wanted != streaming else { return }
@@ -538,7 +538,7 @@ struct Dashboard: View {
               : state.calibration
                 ?? (state.live
                   ? "配信中"
-                  : state.tracking ? (state.mode == nil ? "追跡中" : "Macに接続中") : state.message)
+                  : state.tracking ? (state.mode == nil ? "追跡中" : "プレビュー中") : state.message)
           ).font(
             .subheadline.bold())
         }.padding(.horizontal, 13).frame(minHeight: 39).background(.regularMaterial, in: Capsule())
