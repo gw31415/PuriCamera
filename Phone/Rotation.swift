@@ -9,6 +9,8 @@ struct RotationFilter {
   private(set) var angle = 0.0
   private(set) var gyroOnly = false
   private var needsHeading = true
+  private var uprightSince: Double?
+  private var returning = false
   mutating func alignIfFlat(_ pose: simd_quatf, quarterTurn: simd_quatf, time: Double) {
     guard needsHeading, gyroOnly, let roll = angle(at: time) else { return }
     let axis = simd_float3x3(pose).columns.0
@@ -23,7 +25,26 @@ struct RotationFilter {
   mutating func update(x: Double, y: Double, rate: Double, time: Double) {
     guard x.isFinite, y.isFinite, rate.isFinite, time.isFinite else { return }
     let strength = hypot(x, y)
-    gyroOnly = strength < (history.isEmpty || gyroOnly ? 0.27 : 0.18)
+    if let last = history.last, time <= last.t { return }
+    // Keep integrating rotation through the flat interval. Ignore transient
+    // gravity directions until the phone has been lifted for 120 ms.
+    if history.isEmpty {
+      gyroOnly = strength < 0.30
+    } else if strength < 0.20 {
+      gyroOnly = true
+      uprightSince = nil
+    } else if gyroOnly {
+      if strength < 0.32 {
+        uprightSince = nil
+      } else if let start = uprightSince {
+        if time - start >= 0.12 {
+          gyroOnly = false
+          returning = true
+        }
+      } else {
+        uprightSince = time
+      }
+    }
     if !gyroOnly { needsHeading = false }
     let speed = gyroOnly && abs(rate) < 0.003 ? 0 : rate
     let gravity = atan2(-x, -y)
@@ -40,7 +61,8 @@ struct RotationFilter {
       // Blend back gradually after a flat placement. Gravity cannot
       // distinguish headings when the display is facing straight up.
       let gain = 1 - exp(-min(0.05, dt) * weight * weight / 0.065)
-      let limit = 4.0 * min(dt, 0.05)
+      if !gyroOnly && abs(error) < 0.035 { returning = false }
+      let limit = (returning ? 1.8 : 4.0) * min(dt, 0.05)
       angle += min(limit, max(-limit, error * gain))
     } else if !gyroOnly {
       angle = gravity

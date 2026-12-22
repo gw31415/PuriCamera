@@ -118,6 +118,25 @@ final class Studio: ObservableObject {
   var remoteWatching = false
   var localWatching = false
   var watchID = UUID(), remoteWatchID = UUID()
+  @Published var centerLabel = "正面を再設定"
+  @Published var centerBusy = false
+  private var centerToken = UUID()
+  func recenter() {
+    guard connected, !centerBusy else { return }
+    centerStatus(1)
+    work.async { self.send?(Packet(kind: "recenter")) }
+  }
+  private func centerStatus(_ status: UInt64) {
+    let token = UUID()
+    centerToken = token
+    centerBusy = status == 1
+    centerLabel = centerBusy ? "正面を確認中" : status == 2 ? "顔を検出できません・再試行" : "正面を再設定"
+    if centerBusy {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+        if self.centerToken == token { self.centerStatus(2) }
+      }
+    }
+  }
   @Published var editorOwner: UUID?
 
   @Published var models = [ModelFile]()
@@ -166,6 +185,7 @@ final class Studio: ObservableObject {
   }
   private var watchMode: UInt64 { localWatching ? 1 : 0 }
   func attach(_ output: ((Packet) -> Void)?) {
+    DispatchQueue.main.async { self.centerStatus(0) }
     resetTransfer()
     failedModels.removeAll()
     catalogReady = false
@@ -189,6 +209,7 @@ final class Studio: ObservableObject {
       return
     }
     switch p.kind {
+    case "centerStatus": DispatchQueue.main.async { self.centerStatus(p.seq) }
     case "studio":
       guard let bytes = p.image, let other = try? JSONDecoder().decode(Catalog.self, from: bytes)
       else { return }

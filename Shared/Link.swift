@@ -74,6 +74,8 @@ final class Link {
   var packet: ((Packet) -> Void)?
   var closed: ((String) -> Void)?
   var opened: (() -> Void)?
+  private var sendingSample = false
+  private var newestSample: Packet?
   var busy = false, dead = false
   var last = now()
   init(_ c: NWConnection) { self.c = c }
@@ -102,8 +104,14 @@ final class Link {
     f?(reason)
   }
   func send(_ p: Packet, sent: (() -> Void)? = nil) {
+    if p.kind == "sample" && sendingSample {
+      newestSample = p
+      return
+    }
     guard !dead, let bytes = try? JSONEncoder().encode(p), bytes.count <= 4_194_304 else { return }
     var n = UInt32(bytes.count).bigEndian
+    let sample = p.kind == "sample"
+    if sample { sendingSample = true }
     let frame = p.kind == "frame"
     if frame {
       guard !busy else { return }
@@ -113,6 +121,13 @@ final class Link {
       content: withUnsafeBytes(of: &n) { Data($0) } + bytes,
       completion: .contentProcessed { [weak self] error in
         if frame { self?.busy = false }
+        if sample, let self {
+          self.sendingSample = false
+          if let next = self.newestSample, error == nil {
+            self.newestSample = nil
+            self.send(next)
+          }
+        }
         if let error { self?.close(error.localizedDescription) } else { sent?() }
       })
   }

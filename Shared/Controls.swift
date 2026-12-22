@@ -26,18 +26,6 @@ enum Page: String, CaseIterable, Identifiable, Hashable {
     }
   }
 }
-struct StudioButton: View {
-  let page: Page
-  let open: (Page) -> Void
-  var body: some View {
-    Button {
-      open(page)
-    } label: {
-      Label(page.rawValue, systemImage: page.icon).font(.callout.weight(.medium)).lineLimit(1)
-        .minimumScaleFactor(0.75).frame(maxWidth: .infinity, minHeight: 24)
-    }
-  }
-}
 struct RoutePicker: View {
   @Binding var route: Route
   @Binding var phone: Bool
@@ -161,15 +149,41 @@ struct InlineModel: View {
       }
   }
   private var caption: some View {
-    VStack(spacing: 6) {
-      Text(studio.selected?.name ?? "PuriCamera").font(compact ? .headline : .title2.bold())
-        .lineLimit(1).minimumScaleFactor(0.8)
+    VStack(spacing: compact ? 10 : 6) {
+      Menu {
+        ForEach(studio.models) { item in
+          Button {
+            var next = studio.selection
+            next.model = item.id
+            studio.apply(next)
+          } label: {
+            if studio.selection.model == item.id {
+              Label(item.name, systemImage: "checkmark")
+            } else {
+              Text(studio.peer.contains(item.id) ? item.name : item.name + "（未同期）")
+            }
+          }.disabled(studio.selection.model == item.id || !studio.peer.contains(item.id))
+        }
+      } label: {
+        HStack(spacing: 5) {
+          Text(studio.selected?.name ?? "PuriCamera").lineLimit(1).minimumScaleFactor(0.75)
+          Image(systemName: "chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(
+            .secondary)
+        }.font(compact ? .headline : .title2.bold()).foregroundStyle(.primary)
+      }.menuIndicator(.hidden).disabled(!studio.connected || studio.pending)
+        #if os(macOS)
+          .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
+        #endif
       if available {
-        Label(
-          showing ? "プレビューを停止" : "ライブプレビュー",
-          systemImage: showing ? "pause.circle.fill" : "video.fill"
-        )
-        .foregroundStyle(.blue).font(.subheadline.weight(.medium))
+        Button {
+          playing.toggle()
+        } label: {
+          Label(
+            showing ? "プレビューを停止" : "ライブプレビュー",
+            systemImage: showing ? "pause.circle.fill" : "video.fill"
+          )
+          .foregroundStyle(.blue).font(.subheadline.weight(.medium))
+        }.buttonStyle(.plain)
       } else if studio.editorOwner != nil {
         Text("調整中").font(.caption).foregroundStyle(.secondary)
       }
@@ -178,42 +192,33 @@ struct InlineModel: View {
   var body: some View {
     Group {
       #if os(macOS)
-        HStack(spacing: 16) {
+        HStack(spacing: 12) {
           Button {
             FloatingPreview.shared.show()
           } label: {
-            avatar.frame(width: 104, height: 104).contentShape(Circle())
-          }.accessibilityLabel("プレビューウインドウを開く").help("最前面にプレビューを表示")
+            avatar.frame(width: 148, height: 148).contentShape(Circle())
+          }.buttonStyle(.plain).accessibilityLabel("プレビューウインドウを開く").help("最前面にプレビューを表示")
             .overlay(alignment: .bottomTrailing) {
               if available {
                 Button {
                   playing.toggle()
                 } label: {
-                  Color.clear.frame(width: 34, height: 34).contentShape(Circle())
-                }.accessibilityLabel(showing ? "プレビューを停止" : "ライブプレビュー")
+                  Color.clear.frame(width: 48, height: 48).contentShape(Circle())
+                }.buttonStyle(.plain).accessibilityLabel(showing ? "プレビューを停止" : "ライブプレビュー")
               }
             }
+          caption
+        }
+      #else
+        VStack(spacing: 12) {
           Button {
             playing.toggle()
           } label: {
-            caption
-          }.disabled(!available)
+            avatar.contentShape(Circle())
+          }.buttonStyle(.plain).disabled(!available)
+            .accessibilityLabel(showing ? "プレビューを停止" : "ライブプレビュー")
+          caption.layoutPriority(1)
         }
-        .buttonStyle(.plain)
-      #else
-        Button {
-          playing.toggle()
-        } label: {
-          let layout =
-            compact ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 14))
-          layout {
-            avatar.frame(maxWidth: compact ? 104 : .infinity, maxHeight: compact ? 104 : .infinity)
-            caption
-          }.contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!available)
-        .accessibilityValue(showing ? "プレビュー中" : "停止中")
       #endif
     }
     .onAppear {

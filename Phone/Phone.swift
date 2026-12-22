@@ -180,6 +180,10 @@ final class Tracker: NSObject, ARSessionDelegate {
         Studio.shared.receive(p)
         return
       }
+      if p.kind == "recenter", self.committed == id {
+        self.requestCalibration()
+        return
+      }
       if p.kind == "policy", self.committed == id, let route = p.policy { self.preference(route) }
       if p.kind == "pause" {
         self.paused.insert(id)
@@ -249,21 +253,25 @@ final class Tracker: NSObject, ARSessionDelegate {
   private var candidate: simd_quatf?
   private var count = 0
   var calibrationState: (String?) -> Void = { _ in }
+  func reportCalibration(_ text: String?) {
+    calibrationState(text)
+    Studio.shared.send?(Packet(kind: "centerStatus", seq: text == nil ? 0 : text == "再試行" ? 2 : 1))
+  }
   func requestCalibration() {
     guard listener != nil, calibrationID == nil else { return }
     let id = UUID()
     calibrationID = id
     candidate = nil
     count = 0
-    calibrationState("正面を確認中")
+    reportCalibration("正面を確認中")
     syncCamera()
     work.asyncAfter(deadline: .now() + 6) { [weak self] in
       guard let self, self.calibrationID == id else { return }
       self.calibrationID = nil
-      self.calibrationState("再試行")
+      self.reportCalibration("再試行")
       work.asyncAfter(deadline: .now() + 3) { [weak self] in
         guard let self, self.calibrationID == nil else { return }
-        self.calibrationState(nil)
+        self.reportCalibration(nil)
       }
       self.syncCamera()
     }
@@ -318,7 +326,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         neutral = candidate
         samples = 30
         calibrationID = nil
-        calibrationState(nil)
+        reportCalibration(nil)
         syncCamera()
         guard streaming else { return }
       }
@@ -529,7 +537,7 @@ struct Dashboard: View {
   var pairing: some View {
     PairControls(flow: state.flow, saved: state.code, forget: state.forget)
   }
-  func open(_ p: Page) { page = p }
+
   var home: some View {
     VStack(spacing: 12) {
       HStack {
@@ -561,7 +569,7 @@ struct Dashboard: View {
         Text("Macとペアリング").font(.title2.bold())
         pairing.padding()
       } else {
-        InlineModel(covered: page != nil).frame(maxHeight: expanded ? 208 : 304)
+        InlineModel(covered: page != nil).frame(maxHeight: expanded ? 300 : 428)
       }
       Spacer(minLength: 0)
       HStack {
@@ -577,9 +585,6 @@ struct Dashboard: View {
     VStack(spacing: 14) {
       DisclosureGroup(isExpanded: $expanded) {
         VStack(spacing: 14) {
-          HStack {
-            ForEach([Page.face, .models, .parameters]) { p in StudioButton(page: p, open: open) }
-          }.buttonStyle(.bordered)
           RoutePicker(
             route: Binding(
               get: { state.route }, set: { state.choose($0, phone: state.mode?.phone ?? false) }),

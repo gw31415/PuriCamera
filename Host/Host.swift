@@ -3,7 +3,56 @@ import Network
 import SwiftUI
 import os
 
+// One bounded playout queue per stream. Schedule only while packets are pending.
+private final class Playout {
+  private var pending = [(Double, Packet)]()
+  private var next = 0.0
+  private var wake: DispatchWorkItem?
+  private var last = 0.0
+  private var jitter = 0.0
+  func reset() {
+    wake?.cancel()
+    wake = nil
+    pending.removeAll()
+    next = 0
+    last = 0
+    jitter = 0
+  }
+  func enqueue(_ packet: Packet, output: @escaping (Packet) -> Void) {
+    let t = now()
+    if t - last > 0.20 { reset() }
+    if last > 0 {
+      jitter = 0.85 * jitter + 0.15 * min(0.08, abs(t - last - 1.0 / 30))
+    }
+    last = t
+    if next == 0 { next = t + 0.025 }
+    pending.append((t, packet))
+    if pending.count > 4 { pending.removeFirst() }
+    if wake == nil { schedule(output) }
+  }
+  private func schedule(_ output: @escaping (Packet) -> Void) {
+    let task = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.wake = nil
+      let time = now()
+      self.pending.removeAll { time - $0.0 > 0.115 }
+      guard !self.pending.isEmpty else {
+        self.next = 0
+        return
+      }
+      let (arrival, p) = self.pending.removeFirst()
+      let target = min(0.064, 0.018 + 2 * self.jitter)
+      let correction = max(-0.006, min(0.004, (target - (time - arrival)) * 0.12))
+      self.next = time + 1.0 / 30 + correction
+      if !self.pending.isEmpty { self.schedule(output) }
+      output(p)
+    }
+    wake = task
+    work.asyncAfter(deadline: .now() + max(0, next - now()), execute: task)
+  }
+}
 final class Path {
+  fileprivate let frames = Playout(), samples = Playout()
   var info: Packet?
   var usbID = "", idleStart = false
   var sentPolicy: Route?
@@ -18,6 +67,8 @@ final class Path {
   init(_ m: Mode) { mode = m }
   func close() {
 
+    frames.reset()
+    samples.reset()
     link?.closed = nil
     link?.close()
     if let proxy, proxy.isRunning { proxy.terminate() }
@@ -205,6 +256,8 @@ final class Session {
     guard let a = active else { return }
     let idle = camera.idle
     guard paused != idle else { return }
+    a.frames.reset()
+    a.latest = nil
     paused = idle
     a.link?.send(Packet(kind: idle ? "pause" : "resume"))
     if idle {
@@ -254,7 +307,15 @@ final class Session {
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
     if p.kind == "studio" { r.info = p }
-    if p.kind.hasPrefix("model") || ["studio", "sample", "rejected"].contains(p.kind) {
+    if p.kind == "sample" {
+      guard r === active else { return }
+      r.samples.enqueue(p) { [weak self, weak r] packet in
+        guard let self, let r, r === self.active else { return }
+        Studio.shared.receive(packet)
+      }
+      return
+    }
+    if p.kind.hasPrefix("model") || ["studio", "rejected", "centerStatus"].contains(p.kind) {
       if r === active { Studio.shared.receive(p) }
       return
     }
@@ -282,7 +343,17 @@ final class Session {
       return
     }
     guard p.kind == "frame", p.seq > r.sequence, !paused || r === candidate else { return }
-    if candidate?.waiting != nil { return }
+    if r === candidate {
+      draw(p, r)
+      return
+    }
+    r.frames.enqueue(p) { [weak self, weak r] packet in
+      guard let self, let r, r === self.active else { return }
+      self.draw(packet, r)
+    }
+  }
+  private func draw(_ p: Packet, _ r: Path) {
+    guard p.seq > r.sequence, !paused || r === candidate, candidate?.waiting == nil else { return }
     if r.drawing {
       r.latest = p
       return
@@ -311,7 +382,7 @@ final class Session {
         self.deliver(image, p.seq, r)
         if let next = r.latest {
           r.latest = nil
-          self.receive(next, r)
+          self.draw(next, r)
         }
       }
     }
@@ -475,7 +546,7 @@ struct QuickMenu: View {
           Image(systemName: "gearshape")
         }.buttonStyle(.plain).help("設定")
       }
-      InlineModel(compact: true).frame(height: 104)
+      InlineModel(compact: true).frame(height: 148)
         .frame(maxWidth: .infinity, alignment: .leading).padding(14).background(
           LinearGradient(
             colors: [.cyan.opacity(0.16), .indigo.opacity(0.15), .pink.opacity(0.12)],
@@ -493,9 +564,11 @@ struct QuickMenu: View {
       if state.code.isEmpty || state.registering {
         Button("ペアリングを開く", systemImage: "link") { open(.pair) }.buttonStyle(.borderedProminent)
       } else {
-        HStack {
-          ForEach([Page.face, .models, .parameters]) { p in StudioButton(page: p, open: open) }
-        }
+        Button {
+          studio.recenter()
+        } label: {
+          Label(studio.centerLabel, systemImage: "faceid").frame(maxWidth: .infinity)
+        }.controlSize(.large).disabled(!studio.connected || studio.centerBusy)
         Divider()
         RoutePicker(
           route: Binding(get: { state.route }, set: { state.change($0, state.phone) }),
