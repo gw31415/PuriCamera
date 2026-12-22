@@ -60,15 +60,6 @@ final class Avatar {
     for i in 0..<count { ids[String(cString: csmGetParameterIds(p)[i]!)] = i }
     guard count > 0, count <= 4096 else { throw Failure("モデルのパラメータ数が非対応です") }
     base = Array(UnsafeBufferPointer(start: csmGetParameterDefaultValues(p), count: count))
-    if file.name.hasPrefix("桃瀬ひより") {
-      for i in 0..<Int(csmGetPartCount(p)) {
-        let id = String(cString: csmGetPartIds(p)[i]!)
-        if id == "PartArmB" || id == "PartSketch" || id == "PartBackground" {
-          csmGetPartOpacities(p)[i] = 0
-        }
-        if id == "PartArmA" { csmGetPartOpacities(p)[i] = 1 }
-      }
-    }
     var canvas = csmVector2()
     var origin = csmVector2()
     var ppu: Float = 0

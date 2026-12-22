@@ -30,7 +30,7 @@ struct ModelFile: Identifiable {
   let physics: URL?
   let labels: [String: Display.Entry]
   static var standard: URL {
-    Bundle.main.resourceURL!.appendingPathComponent("Hiyori/hiyori_pro_t11.model3.json")
+    Bundle.main.resourceURL!.appendingPathComponent("ArchChan/arch chan model0.model3.json")
   }
   var bundled: Bool { meta.path.hasPrefix(Bundle.main.bundleURL.path + "/") }
   static var library: URL {
@@ -77,12 +77,10 @@ struct ModelFile: Identifiable {
     id = Data(digest.finalize()).base64EncodedString()
     let title = url.lastPathComponent.replacingOccurrences(of: ".model3.json", with: "")
     name =
-      title == "hiyori_pro_t11"
-      ? "桃瀬ひより Pro"
-      : title == "hiyori_free_t08"
-        ? "桃瀬ひより Free"
-        : ((try? String(contentsOf: folder.appendingPathComponent(".title"), encoding: .utf8))
-          ?? title)
+      url == Self.standard
+      ? "Arch-chan"
+      : ((try? String(contentsOf: folder.appendingPathComponent(".title"), encoding: .utf8))
+        ?? title)
     var map = [String: Display.Entry]()
     if let f = refs.DisplayInfo, let u = try? file(f),
       let d = try? JSONDecoder().decode(Display.self, from: Data(contentsOf: u))
@@ -93,11 +91,7 @@ struct ModelFile: Identifiable {
   }
   static func scan() -> [ModelFile] {
     let fm = FileManager.default
-    var list = [
-      standard,
-      standard.deletingLastPathComponent().appendingPathComponent(
-        "Free/hiyori_free_t08.model3.json"),
-    ]
+    var list = [standard]
     for dir
       in (try? fm.contentsOfDirectory(
         at: library, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []

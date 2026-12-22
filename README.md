@@ -4,7 +4,7 @@
 
 ## ビルド
 
-Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMetalツールチェーンを想定。Gitにはモデルを含めない。手元のプロジェクトには配置済み。新規取得時は[桃瀬ひより](https://www.live2d.com/learn/sample/momose-hiyori/)の利用条件に同意した上で Scripts/model --accepted-terms を実行する。モデルの改変・再配布を避け、公開・配信前に用途を確認する。
+Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMetalツールチェーンを想定。標準モデルは [Arch-chan](https://github.com/Speykious/arch-chan/tree/ed43dcf7e88d56f79d2e42fecb084bf6923f44e0/Live2D)（RavioliMavioli 作、Speykious 保存、CC0 1.0）。実行用データとライセンスを ArchChan/ に同梱している。
 
 - Scripts/build で署名なしビルド。
 - Scripts/signed-build で開発署名付きビルド。必要時のみ -allowProvisioningUpdates を渡す。別チームならproject.ymlのTeam、App Group、Bundle IDとCamera/main.swiftの署名要件、Host/CameraOut.swiftの拡張IDを合わせる。
@@ -18,7 +18,7 @@ iPhone と Mac の両方を更新する。Mac はメニューバーから顔入�
 - **ライブプレビュー**　モデルアイコンを押すとその場で開始し、もう一度押すと停止する。プレビュー用にモデルを 640×360 で再描画する。仮想カメラ出力は 1280×720 のまま。Mac のプレビュー中は顔入力の数値も暗号化接続で送る。Mac のメニューを閉じるとそのプレビューを停止する。調整画面は独立したプレビューを使用する。
 - **顔入力**　ARKit からモデルへ渡す前の補正。目の開きは 1 − まばたき値。左右別または共通の感度と閉眼・全開の基準を設定できる。顔入力はモデル共通。
 - **Live2D**　モデルから得た全パラメータの名前・IDと値域で調整する。固定値が連動に優先する。調整中は専用プレビューで比較し、適用後に配信へ反映。設定は iPhone が管理し、Mac は接続時に更新を受け取る。
-- **モデル**　Pro と Free のほか、信頼できる配布元の利用許諾を得たモデルのみ使用する。ZIPFoundation 0.9.19 を SwiftPM で取得する。model3.json が一つ入ったフォルダか ZIP をMacで登録する。接続時と追加時にiPhoneにないモデルを自動転送し、検証後に選択可能になる。自動同期を切ると個別に転送できる。進行中の転送は完了まで続く。削除や逆方向の同期は行わない。相手側にモデルがない場合は iPhone で同梱モデルに戻して Mac から再接続する。現状、モデル固有の表情ファイル・モーション・任意の物理設定の完全再現には対応しない。
+- **モデル**　標準モデルのほか、信頼できる配布元の利用許諾を得たモデルのみ使用する。ZIPFoundation 0.9.19 を SwiftPM で取得する。model3.json が一つ入ったフォルダか ZIP をMacで登録する。接続時と追加時にiPhoneにないモデルを自動転送し、検証後に選択可能になる。自動同期を切ると個別に転送できる。進行中の転送は完了まで続く。削除や逆方向の同期は行わない。相手側にモデルがない場合は iPhone で同梱モデルに戻して Mac から再接続する。現状、モデル固有の表情ファイル・モーション・任意の物理設定の完全再現には対応しない。
 
 ## 初回設定と確認手順
 

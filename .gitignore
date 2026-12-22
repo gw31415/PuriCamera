@@ -1,6 +1,5 @@
 .build/
 *.xcodeproj/
-Hiyori/
 .DS_Store
 *.log
 .signed/

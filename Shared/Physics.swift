@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-// Hiyori uses horizontal / angular inputs and angle outputs. A constrained
+// A constrained
 // particle chain follows the anchor, retaining momentum across route changes.
 final class Dynamics {
   struct Ref: Decodable { let Id: String }
