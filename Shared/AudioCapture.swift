@@ -18,6 +18,14 @@ struct AudioLearningState: Equatable {
   var level: Float
 }
 
+/// Live comparison for an unapplied learning result. Shown on this device only.
+struct AudioCandidateState: Equatable {
+  var id: UUID
+  /// Nil when this mic has no statistics yet.
+  var before: [Float]?
+  var after: [Float]
+}
+
 struct AudioCaptureState: Equatable {
   var consent = false
   /// The mic is running for the current demand.
@@ -30,10 +38,26 @@ struct AudioCaptureState: Equatable {
   var preferred = ""
   var learned: String?
   var learning: AudioLearningState?
+  var candidate: AudioCandidateState?
+  var restorable = false
   var notice = ""
   var issue = ""
   var level: Float = 0
   var speech: Float = 0
+  private var meterTime: Double?
+
+  mutating func updateMeter(_ values: [String: Float], at time: Double) {
+    level = values[AudioChannel.level] ?? 0
+    speech = values[AudioChannel.speech] ?? 0
+    meterTime = time
+  }
+
+  mutating func expireMeter(at time: Double) {
+    guard let meterTime, !active || time - meterTime >= AudioAnalysis.latency else { return }
+    level = 0
+    speech = 0
+    self.meterTime = nil
+  }
 }
 
 private enum CaptureProblem: LocalizedError {
@@ -60,27 +84,34 @@ final class AudioSink {
   private var enabled = false
   /// Output frames the converter has absorbed but not yet produced, per source format.
   private var pending: Double = 0
+  private var generation: UInt64 = 0
+  /// Reused between callbacks; released on stop.
+  private var converted: AVAudioPCMBuffer?
 
   init(ring: OSAllocatedUnfairLock<AudioSampleRing>) { self.ring = ring }
-  func enable() {
+  /// The returned token lets a callback source be refused once capture has been restarted.
+  @discardableResult func enable() -> UInt64 {
     gate.lock()
+    defer { gate.unlock() }
     enabled = true
-    gate.unlock()
+    generation += 1
+    return generation
   }
   func disable() {
     gate.lock()
     enabled = false
     // The resampler holds a few ms of input; none of it may surface in the next generation.
     converter = nil
+    converted = nil
     pending = 0
     gate.unlock()
   }
   /// `start` is the uptime of the first frame of `buffer`.
-  func receive(_ buffer: AVAudioPCMBuffer, start: Double) {
+  func receive(_ buffer: AVAudioPCMBuffer, start: Double, token: UInt64? = nil) {
     guard buffer.frameLength > 0, start.isFinite else { return }
     gate.lock()
     defer { gate.unlock() }
-    guard enabled else { return }
+    guard enabled, token ?? generation == generation else { return }
     if converter?.inputFormat != buffer.format {
       converter = AVAudioConverter(from: buffer.format, to: target)
       converter?.downmix = true
@@ -88,10 +119,15 @@ final class AudioSink {
     }
     guard let converter else { return }
     let ratio = AudioAnalysis.rate / buffer.format.sampleRate
+    // At most one second per callback, the size of the ring.
     guard ratio.isFinite, ratio > 0,
-      let out = AVAudioPCMBuffer(
-        pcmFormat: target, frameCapacity: AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64),
-      let data = out.floatChannelData?[0]
+      Double(buffer.frameLength) * ratio <= Double(AudioAnalysis.capacity)
+    else { return }
+    if converted == nil {
+      converted = AVAudioPCMBuffer(
+        pcmFormat: target, frameCapacity: AVAudioFrameCount(AudioAnalysis.capacity + 64))
+    }
+    guard let out = converted, let data = out.floatChannelData?[0]
     else { return }
     var supplied = false, failure: NSError?
     let status = converter.convert(to: out, error: &failure) { _, availability in
@@ -121,15 +157,20 @@ private struct SamplePointer: @unchecked Sendable {
   /// AVCapture delivers CMSampleBuffers in the device's own PCM layout.
   final class DeviceRelay: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     let sink: AudioSink
+    let token: UInt64
     let queue = DispatchQueue(label: "dev.amas.PuriCamera.audio", qos: .userInitiated)
-    init(_ sink: AudioSink) { self.sink = sink }
+    init(_ sink: AudioSink, token: UInt64) {
+      self.sink = sink
+      self.token = token
+    }
 
     func captureOutput(
       _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
       from connection: AVCaptureConnection
     ) {
       guard CMSampleBufferIsValid(sampleBuffer), let pcm = Self.decode(sampleBuffer) else { return }
-      sink.receive(pcm, start: now() - Double(pcm.frameLength) / pcm.format.sampleRate)
+      sink.receive(
+        pcm, start: now() - Double(pcm.frameLength) / pcm.format.sampleRate, token: token)
     }
     /// Wraps the buffer's PCM without copying. AVAudioPCMBuffer owns the list's memory.
     static func decode(_ sample: CMSampleBuffer) -> AVAudioPCMBuffer? {
@@ -182,6 +223,7 @@ private struct SamplePointer: @unchecked Sendable {
 /// only requestConsent, bound to an explicit user action, can.
 final class AudioCapture {
   static let shared = AudioCapture()
+  var onStopped: (() -> Void)?
   /// Window centre in uptime microseconds, contract values, input quality 0...1.
   var onFeatures: ((Int64, [String: Float], Float) -> Void)?
   /// Enabled locally, authorized and present. When true, `reason` names the input.
@@ -196,7 +238,12 @@ final class AudioCapture {
   private let consentKey = "audio.consent", inputKey = "audio.input"
   private var demand = false
   private var learning: (token: UUID, state: AudioLearningState, since: Double)?
+  /// Profile key of the mic being learned.
+  private var learningInput = ""
+  private var candidate: VoiceCandidate?
+  private var latest: [Float]?
   private var hold: String?
+  private var interruptionHold: String?
   private var running: UInt64?
   private var generation: UInt64 = 0
   private var attempts: [Double] = []
@@ -234,7 +281,9 @@ final class AudioCapture {
 
   /// Re-evaluates consent, permission, device presence and the need to run after an explicit
   /// action or an external event. One start attempt at most; no retry loop.
-  func refresh() {
+  func refresh(retry: Bool = false) {
+    // Camera, foreground and settings changes cannot authorize an audio resumption.
+    if retry { interruptionHold = nil }
     state.consent = UserDefaults.standard.bool(forKey: consentKey)
     state.permission = Self.permission()
     if state.permission == .granted { state.notice = "" }
@@ -265,7 +314,7 @@ final class AudioCapture {
       #endif
     case .granted:
       UserDefaults.standard.set(true, forKey: consentKey)
-      refresh()
+      refresh(retry: true)
     }
   }
   /// Stops capture, discards pending samples and clears the local opt-in.
@@ -300,7 +349,10 @@ final class AudioCapture {
   @discardableResult func beginLearning() -> Bool {
     guard Self.canLearn(state) else { return false }
     guard learning == nil else { return true }
+    guard !profileKey.isEmpty else { return false }
+    discardCandidate()
     calibration.cancel()
+    learningInput = profileKey
     state.issue = ""
     learning = (
       UUID(),
@@ -314,17 +366,64 @@ final class AudioCapture {
   static func canLearn(_ s: AudioCaptureState) -> Bool {
     s.consent && s.permission == .granted && s.active
   }
+  /// Discards unfinished takes and any unapplied result.
   func cancelLearning() {
-    guard learning != nil else { return }
+    guard learning != nil || candidate != nil else { return }
+    discardCandidate()
     abandon("")
   }
-  /// Deletes the saved statistics of the current mic only.
-  func resetLearning() {
-    if learning != nil { abandon("") }
-    store.remove(for: profileKey)
-    extractor?.setProfile(nil)
-    state.learned = nil
+  /// The only path that persists learned statistics or changes what is reported.
+  func applyLearning(_ id: UUID) {
+    // A decision about an older result leaves the current one alone.
+    guard let pending = candidate, pending.id == id else { return }
+    guard running == generation, state.consent, UserDefaults.standard.bool(forKey: consentKey),
+      Self.permission() == .granted, currentInput()?.id == state.input?.id
+    else { return cancelLearning() }
+    if pending.accept(id, input: profileKey, into: store) {
+      extractor?.setProfile(pending.profile)
+      state.issue = ""
+    } else {
+      state.issue = "学習内容を保存できませんでした"
+    }
+    discardCandidate()
+    refreshStored()
     publish()
+  }
+  /// Undoes the last applied learning of the current mic.
+  func restoreLearning() {
+    cancelLearning()
+    guard store.restore(for: profileKey) else {
+      state.issue = "以前の学習内容に戻せませんでした"
+      publish()
+      return
+    }
+    extractor?.setProfile(store.profile(for: profileKey))
+    state.issue = ""
+    refreshStored()
+    publish()
+  }
+  /// Deletes the saved statistics of the current mic only, including the previous generation.
+  func resetLearning() {
+    cancelLearning()
+    guard store.remove(for: profileKey) else {
+      state.issue = "学習内容を削除できませんでした"
+      publish()
+      return
+    }
+    extractor?.setProfile(nil)
+    state.issue = ""
+    refreshStored()
+    publish()
+  }
+
+  private func discardCandidate() {
+    candidate = nil
+    latest = nil
+    state.candidate = nil
+  }
+  private func refreshStored() {
+    state.learned = store.profile(for: profileKey) == nil ? nil : state.input?.name
+    state.restorable = store.canRestore(for: profileKey)
   }
 
   // MARK: State machine
@@ -385,7 +484,8 @@ final class AudioCapture {
     let input = currentInput()
     let changed = input?.id != state.input?.id || input?.name != state.input?.name
     state.input = input
-    state.learned = store.profile(for: profileKey) == nil ? nil : input?.name
+    if changed { discardCandidate() }
+    refreshStored()
     if changed, running != nil { stop() }
     reconcile()
   }
@@ -401,7 +501,7 @@ final class AudioCapture {
   private func reconcile() {
     let wanted = Self.wanted(
       demand: demand, consent: state.consent,
-      permission: state.permission, held: hold != nil, input: state.input != nil)
+      permission: state.permission, held: interruptionHold != nil || hold != nil, input: state.input != nil)
     if wanted, running == nil {
       start()
     } else if !wanted, running != nil {
@@ -411,7 +511,7 @@ final class AudioCapture {
   }
 
   /// Synchronous on work: when this returns the microphone is released and no callback follows,
-  /// except the single empty frame that marks the end of the stream.
+  /// except the synchronous stop notification. Empty analysis windows are unrelated.
   private func stop() {
     generation += 1
     running = nil
@@ -420,12 +520,14 @@ final class AudioCapture {
     tick = nil
     sink.disable()
     release()
-    ring.withLock { $0.reset() }
+    // Replace rather than rewind the ring, so that no samples stay in memory.
+    ring.withLock { $0 = AudioSampleRing() }
+    for i in window.indices { window[i] = 0 }
     extractor?.reset()
-    state.level = 0
-    state.speech = 0
+    discardCandidate()
+    state.expireMeter(at: now())
     if learning != nil { abandon("マイクが停止したため学習を中止しました") }
-    onFeatures?(micros(now()), [:], 0)
+    onStopped?()
   }
 
   private func start() {
@@ -440,14 +542,14 @@ final class AudioCapture {
       ring.withLock { $0.reset() }
       extractor.setProfile(store.profile(for: profileKey))
       extractor.reset()
-      sink.enable()
+      let source = sink.enable()
       #if os(iOS)
         hostOffset = now() - AVAudioTime.seconds(forHostTime: mach_absolute_time())
       #endif
-      try launch()
+      try launch(source)
       // The active route or device decides which saved statistics apply.
       extractor.setProfile(store.profile(for: profileKey))
-      state.learned = store.profile(for: profileKey) == nil ? nil : state.input?.name
+      refreshStored()
       running = token
       state.active = true
       let timer = DispatchSource.makeTimerSource(queue: work)
@@ -485,7 +587,7 @@ final class AudioCapture {
   }
 
   /// Mixing, without speaker or hands-free options, leaves other audio on its current route.
-  private func launch() throws {
+  private func launch(_ token: UInt64) throws {
     #if os(iOS)
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(
@@ -504,7 +606,7 @@ final class AudioCapture {
           time.isHostTimeValid
           ? AVAudioTime.seconds(forHostTime: time.hostTime) + offset
           : now() - Double(buffer.frameLength) / buffer.format.sampleRate
-        sink.receive(buffer, start: start)
+        sink.receive(buffer, start: start, token: token)
       }
       self.engine = engine
       try engine.start()
@@ -525,7 +627,7 @@ final class AudioCapture {
       let output = AVCaptureAudioDataOutput()
       guard session.canAddOutput(output) else { throw CaptureProblem.start }
       session.addOutput(output)
-      let relay = DeviceRelay(sink)
+      let relay = DeviceRelay(sink, token: token)
       output.setSampleBufferDelegate(relay, queue: relay.queue)
       session.startRunning()
       guard session.isRunning else { throw CaptureProblem.start }
@@ -559,7 +661,7 @@ final class AudioCapture {
   private func publish() {
     state.learning = learning?.state
     state.preferred = UserDefaults.standard.string(forKey: inputKey) ?? ""
-    let (ok, reason) = Self.availability(state, hold: hold)
+    let (ok, reason) = Self.availability(state, hold: interruptionHold ?? hold)
     state.available = ok
     state.reason = reason
     let next = (ok, reason)
@@ -580,13 +682,21 @@ final class AudioCapture {
   private func conclude() {
     switch calibration.finish() {
     case .success(let profile):
-      store.save(profile, for: profileKey)
-      extractor?.setProfile(profile)
-      state.learned = state.input?.name
-      state.issue = ""
+      if learningInput == profileKey {
+        let pending = VoiceCandidate(
+          input: profileKey, profile: profile, before: store.profile(for: profileKey))
+        candidate = pending
+        let zeros = [Float](repeating: 0, count: AudioChannel.vowels.count)
+        state.candidate = AudioCandidateState(
+          id: pending.id, before: pending.before.map { _ in zeros }, after: zeros)
+        state.issue = ""
+      } else {
+        state.issue = "入力が変わったため学習を中止しました"
+      }
     case .failure(let issue):
       state.issue = issue.message
     }
+    calibration.cancel()
     learning = nil
     reconcile()
   }
@@ -623,10 +733,14 @@ final class AudioCapture {
       guard let extractor else { break }
       let measured = window.withUnsafeBufferPointer { extractor.measure($0.baseAddress!) }
       let frame = extractor.features(measured)
+      state.updateMeter(frame.values, at: pulled.center)
       onFeatures?(micros(pulled.center), frame.values, frame.confidence)
       guard token == generation else { return }
       if let l = learning {
-        learn(l, measured, frame.values)
+        learn(l, measured)
+      } else if candidate != nil, frame.values[AudioChannel.speech] ?? 0 > 0.5, let measured {
+        // Compared at the meter rate below, not per window.
+        latest = measured.coefficients
       }
     }
     if let l = learning {
@@ -639,14 +753,19 @@ final class AudioCapture {
     }
     if now() - meterAt >= 0.1 {
       meterAt = now()
+      state.expireMeter(at: meterAt)
+      // The last voiced comparison stays on screen through pauses.
+      if let candidate, let latest {
+        let compared = candidate.compare(latest)
+        state.candidate?.before = compared.before
+        state.candidate?.after = compared.after
+      }
       // Permission can be revoked in system settings without a notification.
       if Self.permission() != .granted { refresh() } else { onState?(state) }
     }
   }
 
-  private func learn(_ current: (token: UUID, state: AudioLearningState, since: Double), _ measured: VoiceFrame?, _ values: [String: Float]) {
-    state.level = values[AudioChannel.level] ?? 0
-    state.speech = values[AudioChannel.speech] ?? 0
+  private func learn(_ current: (token: UUID, state: AudioLearningState, since: Double), _ measured: VoiceFrame?) {
     var l = current
     if l.state.recording {
       guard let measured else { return }
@@ -736,20 +855,20 @@ final class AudioCapture {
         context.source == .system
       else { return }
       switch context.interruptionContext?.reason {
-      case .builtInMicMuted: hold = "内蔵マイクがミュートされています"
-      case .routeDisconnected: hold = "マイクの接続が切断されました"
-      default: hold = "通話などでマイクを中断されました"
+      case .builtInMicMuted: interruptionHold = "内蔵マイクがミュートされています"
+      case .routeDisconnected: interruptionHold = "マイクの接続が切断されました"
+      default: interruptionHold = "通話などでマイクを中断されました"
       }
       stop()
       publish()
     }
     @available(iOS 27, *)
     private func resumed(_ n: Notification) {
-      guard running == nil, hold != nil,
+      guard running == nil, interruptionHold != nil,
         let context = n.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext,
         context.recommendation == .shouldResume
       else { return }
-      refresh()
+      refresh(retry: true)
     }
     private func interrupted(_ n: Notification) {
       guard let info = n.userInfo, let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -757,13 +876,13 @@ final class AudioCapture {
       else { return }
       if type == .began {
         guard running != nil else { return }
-        hold = "通話などでマイクを中断されました"
+        interruptionHold = "通話などでマイクを中断されました"
         stop()
         publish()
       } else if let options = info[AVAudioSessionInterruptionOptionKey] as? UInt,
         AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
       {
-        refresh()
+        refresh(retry: true)
       }
     }
 
@@ -775,8 +894,9 @@ final class AudioCapture {
         if !force, input == state.input, engine?.isRunning == true { return }
         stop()
       }
+      if input != state.input { discardCandidate() }
       state.input = input
-      state.learned = store.profile(for: profileKey) == nil ? nil : input?.name
+      refreshStored()
       reconcile()
     }
   #endif

@@ -75,7 +75,7 @@ extension Session {
     failedUSB.removeAll()
     attempted.removeAll()
     if let c = candidate {
-      if c.waiting != nil { return }
+      guard c.canDiscardCandidate else { return }
       candidate = nil
       c.close()
     }
@@ -128,7 +128,7 @@ extension Session {
         fail(c, "USB接続待ち")
         return
       }
-      if wired && !c.mode.usb && c.waiting == nil {
+      if wired && !c.mode.usb && c.canDiscardCandidate {
         candidate = nil
         c.close()
       } else {

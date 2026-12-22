@@ -7,17 +7,59 @@ final class ExpressionDraft: ObservableObject {
   @Published private(set) var base = Profile()
   @Published var draft = Profile()
 
-  var dirty: Bool { !ProfileMerge.same(base, draft) }
+  @Published var device = DeviceExpressionOptions()
+  @Published private(set) var appliedDevice = DeviceExpressionOptions()
+  @Published private(set) var loaded = false
+
+  init() {
+    #if os(iOS)
+      work.async {
+        let state = Adaptation.shared.state
+        let options = DeviceExpressionOptions(
+          inference: Inference.shared.options, enabled: state.enabled, strength: state.strength)
+        DispatchQueue.main.async {
+          self.device = options
+          self.appliedDevice = options
+          self.loaded = true
+        }
+      }
+    #endif
+  }
+
+  func confirm(_ options: DeviceExpressionOptions) {
+    appliedDevice = options
+  }
+
+  func calibrationChanged(enabled: Bool) {
+    appliedDevice.enabled = enabled
+    device.enabled = enabled
+  }
+
+  var changes: DeviceExpressionOptions? { device == appliedDevice ? nil : device }
+  var dirty: Bool { changes != nil || !ProfileMerge.same(base, draft) }
   /// Follows the applied settings while there is nothing to lose.
   func sync(_ latest: Profile) {
-    if !dirty || ProfileMerge.same(draft, latest) { reset(latest) }
+    if ProfileMerge.same(base, draft) || ProfileMerge.same(draft, latest) {
+      base = latest
+      draft = latest
+    }
   }
   func reset(_ latest: Profile) {
+    device = appliedDevice
     base = latest
     draft = latest
   }
+  /// Absent expression settings are compared as the compatibility preset they evaluate as, so
+  /// a first edit does not count the untouched defaults as changes over another device's.
+  func merge(_ latest: Profile) -> ProfileMerge? {
+    var profiles = [base, draft, latest]
+    if profiles.contains(where: { $0.v2 != nil }) {
+      for i in profiles.indices { profiles[i].v2 = profiles[i].expression }
+    }
+    return ProfileMerge(base: profiles[0], draft: profiles[1], latest: profiles[2])
+  }
   func rebase(_ latest: Profile) {
-    guard let merged = ProfileMerge(base: base, draft: draft, latest: latest) else { return }
+    guard let merged = merge(latest) else { return }
     base = latest
     draft = merged.profile
   }
@@ -159,6 +201,7 @@ struct ExpressionPage: View {
   @ObservedObject var studio = Studio.shared
   @ObservedObject var store = ExpressionDraft.shared
   @Environment(\.scenePhase) private var phase
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State private var token = UUID()
   @State private var before = false
   @State private var visible = false
@@ -198,7 +241,9 @@ struct ExpressionPage: View {
     #if os(macOS)
       FloatingPreview.shared.edit(token, shown, key: "", reveal: reveal)
     #else
-      studio.watch(token, previewVisible(phase) ? shown : nil)
+      studio.watch(
+        token, previewVisible(phase) ? shown : nil,
+        device: stale || before || !valid ? nil : store.changes)
     #endif
   }
 
@@ -221,7 +266,7 @@ struct ExpressionPage: View {
               height: wide ? nil : min(geo.size.height * 0.34, 240))
             VStack(spacing: 0) {
               form
-              actions
+              if !scrollingActions { actions }
             }
           }
         }
@@ -239,6 +284,8 @@ struct ExpressionPage: View {
       #if os(macOS)
         FloatingPreview.shared.finish(token)
       #else
+        // Capture needs this page's camera demand; unaccepted examples go with the page.
+        AdaptationModel.shared.run { $0.cancel() }
         studio.watch(token, nil)
       #endif
       if studio.editorOwner == token { studio.editorOwner = nil }
@@ -246,6 +293,10 @@ struct ExpressionPage: View {
     .onChange(of: store.draft) { _, _ in
       before = false
       refresh(reveal: true)
+    }
+    .onChange(of: store.device) { _, _ in
+      before = false
+      refresh()
     }
     .onChange(of: before) { _, _ in refresh(reveal: true) }
     .onChange(of: studio.selection) { _, latest in
@@ -273,14 +324,27 @@ struct ExpressionPage: View {
     }
   }
 
+  /// A fixed bar would crowd out the form at accessibility text sizes.
+  private var scrollingActions: Bool {
+    #if os(iOS)
+      typeSize.isAccessibilitySize
+    #else
+      false
+    #endif
+  }
+
   private var actions: some View {
     VStack(spacing: 8) {
       if !valid { Text("赤字の項目を確認してください").font(.caption).foregroundStyle(.red) }
-      HStack {
+      let layout =
+        scrollingActions ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout())
+      layout {
+        // Explicit styles keep a Form row from triggering both buttons at once.
         Button("下書きを破棄", role: .destructive) { store.reset(studio.selection) }
+          .buttonStyle(.bordered)
           .disabled(!store.dirty && !stale)
-        Spacer()
-        Button("変更を適用") { studio.apply(store.draft) }.buttonStyle(.borderedProminent)
+        if !scrollingActions { Spacer() }
+        Button("変更を適用") { studio.apply(store.draft, device: store.changes) }.buttonStyle(.borderedProminent)
           .disabled(!store.dirty || !valid || stale || studio.pending || !canEdit)
       }.controlSize(.large)
     }.padding(.horizontal).padding(.vertical, 12)
@@ -288,13 +352,22 @@ struct ExpressionPage: View {
 
   private var form: some View {
     Form {
+      #if os(iOS)
+        CameraSection()
+      #endif
+      if scrollingActions { Section { actions } }
       if !studio.compatibility.isEmpty {
         Section { Label(studio.compatibility, systemImage: "exclamationmark.triangle") }
       }
       if stale { conflict }
       basics
+      InferenceSettings()
+      AdaptationSettings()
       manual
       mapping
+      if let file {
+        RigSettings(file: file, profile: $store.draft).id(file.id)
+      }
       gestures
       triggers
       neutral
@@ -310,7 +383,7 @@ struct ExpressionPage: View {
   }
 
   private var conflict: some View {
-    let merge = ProfileMerge(base: store.base, draft: store.draft, latest: studio.selection)
+    let merge = store.merge(studio.selection)
     return Section("設定の競合") {
       Label("編集中に設定が更新されました。下書きは残っています。", systemImage: "arrow.triangle.2.circlepath")
       if let merge {

@@ -139,6 +139,28 @@ enum LipSync {
       share: unit(share))
   }
 
+  /// A usable optional estimate and its confidence. Anything absent or invalid is no estimate.
+  static func proposal(_ id: String, _ values: [String: Float], _ confidence: [String: Float])
+    -> (value: Float, confidence: Float)?
+  {
+    guard let v = ExpressionChannel.validate(id, values[id] ?? .nan), let c = confidence[id], c.isFinite, c > 0
+    else { return nil }
+    return (v, min(1, c))
+  }
+
+  /// Interpolates the measured audio opening toward the estimated one (§10.1), so the two
+  /// are never added. An estimated closure takes the place of the opening. Without current
+  /// speech nothing changes, which keeps silent expressions as they are.
+  static func refine(_ audio: inout Audio, _ values: [String: Float], _ confidence: [String: Float]) {
+    guard (ExpressionChannel.validate("audio.speech", values["audio.speech"] ?? .nan) ?? 0) >= 0.6 else { return }
+    let close = proposal(InferenceChannel.lipClose, values, confidence).map { $0.value * $0.confidence } ?? 0
+    if close > 0 {
+      audio.close = max(audio.close, close)
+    } else if audio.close < 0.6, let p = proposal(InferenceChannel.mouthOpen, values, confidence) {
+      audio.open += (p.value - audio.open) * p.confidence
+    }
+  }
+
   /// The face's part of the opening is `faceWeight`, at most `1 - share`. Whatever part a
   /// missing face leaves unfilled counts as silence, so an unlikely or stale voice alone
   /// opens the mouth only in proportion to its own weight, without a step as the face fades.

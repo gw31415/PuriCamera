@@ -1,4 +1,44 @@
 import Foundation
+import simd
+
+/// A completed center survives a camera interruption. Partial averages belong to one run.
+struct FaceCenter {
+  private(set) var orientation: simd_quatf?
+  private(set) var position: SIMD3<Float>?
+  private var samples = 0
+  private var candidate: simd_quatf?
+  private var positionSum = SIMD3<Float>()
+  private var count = 0
+  var empty: Bool { samples == 0 }
+
+  mutating func beginManual() {
+    candidate = nil
+    count = 0
+    positionSum = .zero
+  }
+  mutating func discardPartial() {
+    if samples < 30 { self = FaceCenter() } else { beginManual() }
+  }
+  mutating func sample(_ rotation: simd_quatf, _ point: SIMD3<Float>, manual: Bool) -> Bool {
+    if manual {
+      count += 1
+      candidate = simd_slerp(candidate ?? rotation, rotation, 1 / Float(count))
+      positionSum += point
+      guard count == 30 else { return false }
+      orientation = candidate
+      position = positionSum / 30
+      samples = 30
+      return true
+    }
+    if samples < 30 {
+      samples += 1
+      orientation = simd_slerp(orientation ?? rotation, rotation, 1 / Float(samples))
+      let previous = position ?? point
+      position = previous + (point - previous) / Float(samples)
+    }
+    return false
+  }
+}
 
 /// Who needs the camera. Pairing is one consumer; the local preview needs none of it.
 struct TrackingDemand {
@@ -16,7 +56,7 @@ struct TrackingDemand {
 enum CameraAccess { case undetermined, granted, denied }
 
 enum TrackingIssue: Equatable {
-  case unsupported, denied, interrupted, stalled
+  case unsupported, denied, interrupted, stalled, noFace
   case failed(String)
   var title: String {
     switch self {
@@ -25,6 +65,7 @@ enum TrackingIssue: Equatable {
     case .interrupted: "カメラ中断中"
     case .stalled: "カメラの映像が届きません"
     case .failed: "顔追跡を開始できません"
+    case .noFace: "顔が見つかりません"
     }
   }
   var reason: String {
@@ -34,15 +75,40 @@ enum TrackingIssue: Equatable {
     case .interrupted: "iOSがカメラを停止しています。使えるようになると自動で再開します。戻らない場合は再試行してください。"
     case .stalled: "カメラを使うほかのアプリを確認して、再試行してください。"
     case .failed(let message): message
+    case .noFace: "顔全体を前面カメラに向け、明るい場所で試してください。映れば自動で再開します。"
     }
   }
   var canRetry: Bool { self != .unsupported && self != .denied }
 }
 
+/// Puts camera timestamps on local uptime, the clock of motion samples and sent frames.
+/// Use one per camera session; it survives interruptions.
+struct CaptureClock {
+  static let motionWait = 0.5
+  private var lag: Double?
+
+  /// ARKit's capture clock is normally uptime. Shift it only when it evidently is not.
+  mutating func align(_ capture: Double, now: Double) -> Double {
+    let current = now - capture
+    let smallest = min(lag ?? current, current)
+    lag = smallest
+    return min(now, capture + ((0..<1).contains(smallest) ? 0 : smallest))
+  }
+
+  /// Bounded by local time only, so an offset camera clock cannot extend the wait.
+  static func awaitsMotion(since start: Double, now: Double) -> Bool {
+    now - start < motionWait
+  }
+}
+
 struct TrackingState {
+  var center = FaceCenter()
   enum Action: Equatable { case none, requestAccess, start, stop }
   static let freshness = 0.3
   static let startupLimit = 8.0
+  /// Frames stopping, or arriving without a face, for this long is worth telling the user.
+  static let stallLimit = 3.0
+  static let missingLimit = 5.0
 
   /// A camera session should exist. The caller creates a new one for every `.start`.
   private(set) var running = false
@@ -55,8 +121,13 @@ struct TrackingState {
   private var capture: Double?
   private var delivering = false
   private var faceReceipt: Double?
+  private var faceLost = false
+  /// Reported while the session keeps running, so it clears by itself on recovery.
+  private var notice: TrackingIssue?
+  private var sampled: (capture: Double, at: Double)?
+  private var missingSince: Double?
 
-  var issue: TrackingIssue? { failure ?? (interrupted ? .interrupted : nil) }
+  var issue: TrackingIssue? { failure ?? (interrupted ? .interrupted : notice) }
 
   mutating func update(wanted: Bool, access: CameraAccess, supported: Bool) -> Action {
     guard wanted else {
@@ -99,10 +170,12 @@ struct TrackingState {
   }
   mutating func interrupt() {
     guard running else { return }
+    center.discardPartial()
     interrupted = true
     watchdog = nil
     delivering = false
     faceReceipt = nil
+    unmonitor()
   }
   mutating func interruptionEnded() {
     guard running else { return }
@@ -117,12 +190,33 @@ struct TrackingState {
     delivering = true
     interrupted = false
     watchdog = nil
+    if notice == .stalled { unmonitor() }
     return true
   }
   /// `received` is local uptime, used to expire the face.
   mutating func face(received: Double) {
     guard running, delivering, received.isFinite else { return }
     faceReceipt = received
+    faceLost = false
+    missingSince = nil
+    if notice == .noFace { notice = nil }
+  }
+  /// A current frame has no tracked face, so the previous one must not be reused.
+  mutating func faceMissing() { faceLost = true }
+  /// Retries only something the user was told about, so a repeated tap cannot restart twice.
+  mutating func retry() -> Action? { issue?.canRetry == true ? reset() : nil }
+  /// `time` is local uptime. The caller's frame tick drives this; no timer is needed.
+  mutating func tick(at time: Double) {
+    guard running, delivering, !interrupted, let capture else { return }
+    if sampled?.capture != capture { sampled = (capture, time) }
+    if let sampled, time - sampled.at >= Self.stallLimit {
+      notice = .stalled
+      missingSince = nil
+    } else if !fresh(at: time) {
+      let since = missingSince ?? time
+      missingSince = since
+      if time - since >= Self.missingLimit { notice = .noFace }
+    }
   }
   mutating func timeout(_ token: Int) -> Bool {
     guard running, watchdog == token else { return false }
@@ -130,7 +224,9 @@ struct TrackingState {
     return true
   }
   func fresh(at time: Double) -> Bool {
-    guard running, !interrupted, let faceReceipt else { return false }
+    guard running, !interrupted, !faceLost, notice != .stalled, let faceReceipt else {
+      return false
+    }
     return (0...Self.freshness).contains(time - faceReceipt)
   }
   /// Overrides the connection status while the camera has something to say.
@@ -145,12 +241,19 @@ struct TrackingState {
     watchdog = serial
   }
   private mutating func end() -> Action {
+    center.discardPartial()
     let was = running
     running = false
     interrupted = false
     watchdog = nil
     delivering = false
     faceReceipt = nil
+    unmonitor()
     return was ? .stop : .none
+  }
+  private mutating func unmonitor() {
+    notice = nil
+    sampled = nil
+    missingSince = nil
   }
 }

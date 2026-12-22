@@ -7,6 +7,7 @@ final class AudioDeviceModel: ObservableObject {
   @Published var state = AudioCaptureState()
   @Published var inputs: [AudioInput] = []
   private var known: AudioInput?
+  private var visible = 0
 
   init() {
     // The shared model lives as long as the process, like the capture it mirrors.
@@ -29,21 +30,26 @@ final class AudioDeviceModel: ObservableObject {
     }
   }
   func appear() {
+    visible += 1
     work.async {
       let inputs = AudioCapture.shared.inputs
       DispatchQueue.main.async { self.inputs = inputs }
       AudioCapture.shared.refresh()
     }
   }
-  /// Leaving the page ends a learning session; nothing else records without demand.
+  /// Leaving the page discards a learning session and any unapplied result. Each section of
+  /// the Group reports separately, so only the last one to leave counts.
   func disappear() {
-    if state.learning != nil { work.async { AudioCapture.shared.cancelLearning() } }
+    visible = max(0, visible - 1)
+    if visible == 0 { cancelLearning() }
   }
   func enable() { work.async { AudioCapture.shared.requestConsent() } }
   func disable() { work.async { AudioCapture.shared.revokeConsent() } }
   func select(_ id: String) { work.async { AudioCapture.shared.selectInput(id) } }
   func learn() { work.async { AudioCapture.shared.beginLearning() } }
   func cancelLearning() { work.async { AudioCapture.shared.cancelLearning() } }
+  func applyLearning(_ id: UUID) { work.async { AudioCapture.shared.applyLearning(id) } }
+  func restoreLearning() { work.async { AudioCapture.shared.restoreLearning() } }
   func resetLearning() { work.async { AudioCapture.shared.resetLearning() } }
   func openSettings() {
     #if os(iOS)
@@ -99,6 +105,26 @@ struct AudioDeviceSettings: View {
       ForEach(model.inputs) { input in Text(input.name).tag(input.id) }
     }
   }
+  private func comparison(_ candidate: AudioCandidateState) -> some View {
+    Group {
+      Text("まだ適用していません。「アイウエオ」と発音して、適用前と適用後の認識を比べてください。")
+        .font(.callout)
+      ForEach(Array(["ア", "イ", "ウ", "エ", "オ"].enumerated()), id: \.offset) { i, name in
+        LabeledContent(name) {
+          Text("\(percent(candidate.before, i)) → \(percent(candidate.after, i))").monospacedDigit()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+          "\(name)、適用前\(percent(candidate.before, i))、適用後\(percent(candidate.after, i))")
+      }
+      Button("適用") { model.applyLearning(candidate.id) }
+      Button("キャンセル", role: .cancel) { model.cancelLearning() }
+    }
+  }
+  private func percent(_ values: [Float]?, _ i: Int) -> String {
+    guard let values, values.indices.contains(i) else { return "未学習" }
+    return "\(Int((values[i] * 100).rounded()))%"
+  }
   private var learning: some View {
     Group {
       if let l = model.state.learning {
@@ -116,6 +142,8 @@ struct AudioDeviceSettings: View {
           Text("\(l.repetition)/3回目").font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
         Button("学習を中止", role: .destructive) { model.cancelLearning() }
+      } else if let candidate = model.state.candidate {
+        comparison(candidate)
       } else {
         HStack {
           Text("このマイクの学習")
@@ -124,7 +152,10 @@ struct AudioDeviceSettings: View {
         }
         Button(model.state.learned == nil ? "学習を開始" : "もう一度学習") { model.learn() }
           .disabled(!model.state.active)
-        if model.state.learned != nil {
+        if model.state.restorable {
+          Button("前の学習状態に戻す") { model.restoreLearning() }
+        }
+        if model.state.learned != nil || model.state.restorable {
           Button("学習内容を削除", role: .destructive) { model.resetLearning() }
         }
         if !model.state.issue.isEmpty {
@@ -165,7 +196,7 @@ struct AudioDeviceSettings: View {
       } header: {
         Text("母音の学習")
       } footer: {
-        Text("無音と「アイウエオ」を各3回ずつ、はっきり発音します。音声は保存せず、特徴量の平均とばらつきだけをこの端末に保存します。この端末のマイクが音声の入力元として使用中のときに学習できます。")
+        Text("無音と「アイウエオ」を各3回ずつ、はっきり発音します。音声は保存しません。「適用」を選んだ場合にだけ、特徴量の平均とばらつきをこの端末に保存します。この端末のマイクが音声の入力元として使用中のときに学習できます。")
       }
     }
     .onAppear { model.appear() }

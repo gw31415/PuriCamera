@@ -79,6 +79,10 @@ precondition(
   sparse.capabilities
     == Capabilities(input: 2, rules: 0, audio: 0, extras: 0, outputs: [:], channels: []))
 precondition(mine.negotiate(sparse.capabilities)?.audio == 0)
+precondition(mine.negotiate(sparse.capabilities)?.supportsRules == false)
+precondition(mine.negotiate(sparse.capabilities)?.supportsManifests == false)
+precondition(mine.negotiate(Capabilities(rules: 1))?.supportsRules == false)
+precondition(shared.supportsRules && shared.supportsManifests)
 let unknown = try decoder.decode(Capabilities.self, from: Data("{}".utf8))
 precondition(mine.negotiate(unknown) == nil)
 
@@ -151,4 +155,21 @@ next.sequence = 9
 precondition(!order.accept(next))
 next.source = UUID()
 precondition(order.accept(next))
-print("PASS: profile migration, legacy edits, packet compatibility, negotiation, input rejection")
+// A route change or USB arrival must let a pending commit resolve, even without a camera wait.
+do {
+  let idle = Path(Mode())
+  idle.idleStart = true
+  precondition(idle.canDiscardCandidate)
+  idle.commitSent = true
+  precondition(!idle.canDiscardCandidate)
+
+  let streaming = Path(Mode())
+  precondition(streaming.canDiscardCandidate)
+  streaming.waiting = 1
+  precondition(!streaming.canDiscardCandidate)
+  streaming.commitSent = true
+  precondition(!streaming.canDiscardCandidate)
+  streaming.waiting = nil
+  precondition(!streaming.canDiscardCandidate)
+}
+print("PASS: profile migration, legacy edits, packet compatibility, negotiation, input rejection, route cancellation")

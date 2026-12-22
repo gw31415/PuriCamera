@@ -14,8 +14,15 @@ struct Change: Codable {
   var model: String?
 }
 extension Capabilities {
-  static let local = Capabilities(channels: ExpressionChannel.all.map(\.id))
+  static let local = Capabilities(outputs: Inference.outputs, channels: ExpressionChannel.all.map(\.id))
 }
+/// iPhone-only settings. Never included in a Profile or transport packet.
+struct DeviceExpressionOptions: Equatable {
+  var inference = InferenceOptions()
+  var enabled = false
+  var strength: Float = 1
+}
+
 final class Studio: ObservableObject {
   static let shared = Studio()
   // All mutable transport state is confined to work.
@@ -31,6 +38,17 @@ final class Studio: ObservableObject {
   @Published var peerManifests = [String: String]()
   @Published var compatibility: String = ""
   private(set) var negotiated: Capabilities?
+  func negotiate(_ peer: Capabilities?) {
+    negotiated = Capabilities.local.negotiate(peer)
+  }
+  private var legacyRules: Bool { send != nil && negotiated?.supportsRules != true }
+  /// Project for this connection only. Keep the full profile in storage and open drafts.
+  func projected(_ profile: Profile) -> Profile {
+    guard legacyRules else { return profile }
+    var result = profile
+    result.v2 = nil
+    return result
+  }
   private var session: UUID?
   private var order = InputOrder()
   private let legacySource = UUID()
@@ -111,14 +129,17 @@ final class Studio: ObservableObject {
     let note =
       !linked
       ? ""
-      : negotiated == nil
-        ? "互換モード（旧バージョン）: 追加の表情・音声設定は保持されます"
+      : legacyRules
+        ? "互換モード（旧バージョン）: 追加の表情設定は保持されます"
         : negotiated?.audio == 0 ? "互換モード: 顔入力のみ" : ""
     preview.refresh(collection)
     DispatchQueue.main.async {
       self.peerManifests = manifests
       self.compatibility = note
       self.models = collection
+      if let file = collection.first(where: { $0.id == snapshot.model }) {
+        RigRecord.confirm(snapshot, file: file)
+      }
       self.selection = snapshot
       self.peer = ids
       self.connected = linked
@@ -139,7 +160,19 @@ final class Studio: ObservableObject {
     catalogReady = false
     send = output
     self.session = output == nil ? nil : session
-    negotiated = output == nil ? nil : Capabilities.local.negotiate(peer)
+    negotiate(output == nil ? nil : peer)
+    if localWatching {
+      watchID = UUID()
+      order = InputOrder()
+      preview.request = watchID
+    }
+    // A missing peer means standalone. A connected legacy peer supports no estimates.
+    #if os(iOS)
+      draftInference.reset()
+      draftInference.configure(negotiated: output == nil ? nil : (negotiated?.outputs ?? [:]))
+    #endif
+    Inference.shared.reset()
+    Inference.shared.configure(negotiated: output == nil ? nil : (negotiated?.outputs ?? [:]))
     remoteWatching = false
     remoteIDs = []
     remoteManifests = [:]
@@ -157,7 +190,9 @@ final class Studio: ObservableObject {
   func announce() {
     let manifests = Dictionary(
       files.map { ($0.id, $0.manifest) }, uniquingKeysWith: { a, _ in a })
-    let catalog = Catalog(profile: current, ids: files.map(\.id), manifests: manifests)
+    let catalog = Catalog(
+      profile: projected(current), ids: files.map(\.id),
+      manifests: negotiated?.supportsManifests == true ? manifests : nil)
     if let bytes = try? JSONEncoder().encode(catalog) {
       send?(Packet(kind: "studio", image: bytes))
     }
@@ -173,14 +208,14 @@ final class Studio: ObservableObject {
       guard let bytes = p.image, let other = try? JSONDecoder().decode(Catalog.self, from: bytes)
       else { return }
       remoteIDs = other.ids
-      remoteManifests = other.manifests ?? [:]
+      remoteManifests = negotiated?.supportsManifests == true ? (other.manifests ?? [:]) : [:]
       catalogReady = true
       syncMissing()
       #if os(macOS)
         if files.contains(where: { $0.id == other.profile.model }) {
           var incoming = other.profile
           // An older iPhone cannot describe v2. Keep what this Mac already stored.
-          if incoming.v2 == nil { incoming.v2 = current.v2 }
+          if legacyRules || incoming.v2 == nil { incoming.v2 = current.v2 }
           adopt(incoming)
         } else {
           report("iPhoneと同じモデルを登録してください")
@@ -193,7 +228,7 @@ final class Studio: ObservableObject {
           change.base == current.revision, files.contains(where: { $0.id == change.next.model }),
           remoteIDs.contains(change.next.model),
           negotiated == nil || change.model == current.model,
-          let next = negotiated == nil || change.next.v2 == nil
+          let next = legacyRules || change.next.v2 == nil
             ? ProfileStore.merge(current, legacy: change.next) : change.next
         else {
           send?(Packet(kind: "rejected"))
@@ -214,7 +249,7 @@ final class Studio: ObservableObject {
     case "sample":
       #if os(macOS)
         guard p.id == watchID, localWatching else { return }
-        if let input = input(from: p) { preview.draw(input) }
+        if let input = input(from: p) { preview.draw(input, projected(preview.profile)) }
       #endif
     default: break
     }
@@ -251,23 +286,35 @@ final class Studio: ObservableObject {
   func observe(_ packet: Packet) {
     if peerAudio { Microphone.shared.observe(packet) }
   }
-  @discardableResult func adopt(_ profile: Profile) -> Bool {
+  @discardableResult func adopt(_ profile: Profile, device: DeviceExpressionOptions? = nil) -> Bool {
     let p = ProfileStore.upgraded(profile)
     guard let f = files.first(where: { $0.id == p.model }) else { return false }
+    var replacement: PoseEngine?
     if current.model != p.model {
       do {
-        let engine = try PoseEngine(f)
-        changed?(engine)
+        replacement = try PoseEngine(f)
       } catch {
         report(error.localizedDescription)
         return false
       }
     }
+    #if os(iOS)
+      if let device {
+        guard Adaptation.shared.applyOptions(enabled: device.enabled, strength: device.strength)
+        else { return false }
+        Inference.shared.options = device.inference
+        devicePreview = nil
+        draftInference.reset()
+        draftInference.options = InferenceOptions()
+        DispatchQueue.main.async { ExpressionDraft.shared.confirm(device) }
+      }
+    #endif
+    if let replacement { changed?(replacement) }
     current = p
     ProfileStore.save(p, .standard)
     return true
   }
-  func apply(_ p: Profile) {
+  func apply(_ p: Profile, device: DeviceExpressionOptions? = nil) {
     guard !pending else { return }
     pending = true
     work.async {
@@ -283,20 +330,23 @@ final class Studio: ObservableObject {
         return
       }
       #if os(macOS)
-        if self.send != nil && self.negotiated == nil && next.v2 != self.current.v2 {
+        if self.legacyRules && next.v2 != self.current.v2 {
           self.report("この設定は接続中のiPhoneでは使えません。iPhoneを更新してください")
           return
         }
         guard let send = self.send,
           let bytes = try? JSONEncoder().encode(
-            Change(base: p.revision, next: next, model: self.current.model))
+            Change(base: p.revision, next: self.projected(next), model: self.current.model))
         else {
           self.report("iPhoneに接続してから適用してください")
           return
         }
         send(Packet(kind: "modify", image: bytes))
       #else
-        self.adopt(next)
+        guard self.adopt(next, device: device) else {
+          self.report("設定を適用できませんでした")
+          return
+        }
         self.publish()
         self.announce()
       #endif
@@ -323,10 +373,34 @@ final class Studio: ObservableObject {
     }
   }
   let preview = PreviewEngine()
-  func sample(_ input: InputFrame) {
+  #if os(iOS)
+    private var devicePreview: DeviceExpressionOptions?
+    private let draftInference = Inference(defaults: nil)
+
+    func resetCameraInference() {
+      Inference.shared.reset()
+      draftInference.reset()
+    }
+
+    var previewWantsVoiceShape: Bool {
+      localWatching && devicePreview != nil && draftInference.wantsVoiceShape
+    }
+
+    /// Reuse the live microphone enrichment without changing microphone demand.
+    func localInput(_ enriched: InputFrame, face: [String: Float]) -> InputFrame? {
+      guard localWatching, let devicePreview else { return nil }
+      var local = enriched
+      local.values.merge(face) { _, raw in raw }
+      Adaptation.shared.correct(
+        &local, enabled: devicePreview.enabled, strength: devicePreview.strength)
+      draftInference.process(&local)
+      return local
+    }
+  #endif
+  func sample(_ input: InputFrame, localOverride: InputFrame? = nil) {
     guard localWatching || remoteWatching else { return }
 
-    if localWatching { preview.draw(input) }
+    if localWatching { preview.draw(localOverride ?? input, projected(preview.profile)) }
     guard remoteWatching, let send else { return }
     var packet = Packet(kind: "sample", id: remoteWatchID)
     if let negotiated, let session {
@@ -339,7 +413,7 @@ final class Studio: ObservableObject {
     }
     send(packet)
   }
-  func watch(_ owner: UUID, _ draft: Profile?) {
+  func watch(_ owner: UUID, _ draft: Profile?, device: DeviceExpressionOptions? = nil) {
     work.async {
       let previous = self.localWatching
       if let draft, let file = self.files.first(where: { $0.id == draft.model }) {
@@ -347,13 +421,6 @@ final class Studio: ObservableObject {
           self.watchID = UUID()
           self.order = InputOrder()
         }
-        var draft = draft
-        #if os(macOS)
-          // Show what an older iPhone will actually render.
-          if self.send != nil && self.negotiated == nil {
-            draft.v2 = ExpressionSettings(preset: .legacy)
-          }
-        #endif
         self.preview.configure(owner, file, draft, request: self.watchID)
         self.localWatching = true
       } else {
@@ -361,6 +428,14 @@ final class Studio: ObservableObject {
         self.localWatching = false
         self.preview.close()
       }
+      #if os(iOS)
+        let options = self.localWatching ? device : nil
+        if self.devicePreview != options {
+          self.devicePreview = options
+          self.draftInference.reset()
+          self.draftInference.options = options?.inference ?? InferenceOptions()
+        }
+      #endif
       #if os(macOS)
         if previous != self.localWatching {
           self.send?(Packet(kind: "watch", id: self.watchID, seq: self.watchMode))
@@ -414,7 +489,7 @@ final class PreviewEngine: ObservableObject {
     }
     gpu.async { self.renderer = nil }
   }
-  func draw(_ input: InputFrame) {
+  func draw(_ input: InputFrame, _ profile: Profile) {
     guard let owner, let file, let engine = previewPose else { return }
     let values = engine.values(input, profile)
     guard !busy else { return }

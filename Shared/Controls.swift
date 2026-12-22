@@ -692,6 +692,12 @@ struct ModelsView: View {
   @State private var choice: ModelFile?
   @AppStorage("syncModels") private var syncModels = true
   @State private var manual: ModelFile?
+  /// The iPhone copy shown when the confirmation opened, in `Packet.replacing` terms.
+  @State private var seen: String?
+  private func confirm(_ model: ModelFile) {
+    seen = studio.peer.contains(model.id) ? studio.peerManifests[model.id] : ""
+    manual = model
+  }
   var body: some View {
     List {
       if !studio.compatibility.isEmpty {
@@ -736,7 +742,7 @@ struct ModelsView: View {
           // Tapping a missing model offers the transfer; a present one is selected.
           let transferable = syncable && !match
           Button {
-            if transferable { manual = model } else { choice = model }
+            if transferable { confirm(model) } else { choice = model }
           } label: {
             HStack {
               Image(systemName: selected ? "checkmark.circle.fill" : "person.crop.square").font(
@@ -750,7 +756,7 @@ struct ModelsView: View {
                     : mismatch
                       ? "付属ファイルが不一致"
                       : match
-                      ? "両端末で一致"
+                      ? (studio.peerManifests[model.id] == nil ? "モデルIDが一致" : "両端末で一致")
                       : studio.syncID == model.id
                         ? "同期中" : transferable ? "iPhoneに転送…" : "相手側にありません"
                 ).font(
@@ -762,8 +768,16 @@ struct ModelsView: View {
             }.modifier(DetailRow())
           }.disabled(!transferable && (selected || !canChoose || studio.pending))
           if mismatch && syncable {
-            Button("付属ファイルを同期", systemImage: "arrow.triangle.2.circlepath") { manual = model }
+            Button("iPhoneの付属ファイルを置き換える…", systemImage: "arrow.triangle.2.circlepath") {
+              confirm(model)
+            }
           }
+          #if os(iOS)
+            if mismatch && !model.bundled {
+              Text("自動では置き換えません。Macの内容にそろえるには、Macの「モデル」画面で操作してください。")
+                .font(.caption).foregroundStyle(.secondary)
+            }
+          #endif
           if !model.actionIssues.isEmpty {
             DisclosureGroup("表情・モーションの注意（\(model.actionIssues.count)件）") {
               ForEach(model.actionIssues, id: \.self) { Text($0).font(.caption) }
@@ -772,17 +786,30 @@ struct ModelsView: View {
         }
       }
       Section {
+        NavigationLink("表情の割り当てと自動最適化") { ExpressionPage() }
+      } footer: {
+        Text("使用中のモデルが対象です。")
+      }
+      Section {
         Button("モデルを追加", systemImage: "plus") { picking = true }.disabled(studio.importing)
         if studio.importing { ProgressView() }
       } footer: {
-        Text("Macに追加したモデルをiPhoneに同期します。使用するモデルは同期後に選んでください。")
+        Text("Macに追加したモデルをiPhoneに同期します。付属ファイルが異なる場合は自動では置き換えません。使用するモデルは同期後に選んでください。")
       }
     }.confirmationDialog(
-      "iPhoneに転送しますか？",
+      seen != "" ? "iPhoneの付属ファイルを置き換えますか？" : "iPhoneに転送しますか？",
       isPresented: Binding(get: { manual != nil }, set: { if !$0 { manual = nil } }),
       presenting: manual
     ) { model in
-      Button(model.name + " を転送") { work.async { studio.syncMissing(model.id) } }
+      let replacing = seen != ""
+      let confirmed = seen
+      Button(
+        model.name + (replacing ? " を置き換える" : " を転送"), role: replacing ? .destructive : nil
+      ) { work.async { studio.syncMissing(model.id, confirmed: confirmed) } }
+    } message: { _ in
+      if seen != "" {
+        Text("iPhoneの付属ファイル（表情・モーションなど）をMacの内容に置き換えます。iPhoneだけにある付属ファイルは削除されます。")
+      }
     }.fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .zip]) { result in
       do { studio.install(try result.get()) } catch { studio.issue = error.localizedDescription }
     }.confirmationDialog(

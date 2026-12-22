@@ -26,6 +26,9 @@ struct Capabilities: Codable, Equatable {
 }
 
 extension Capabilities {
+  var supportsRules: Bool { rules >= 2 }
+  var supportsManifests: Bool { extras >= 1 }
+
   private enum CodingKeys: String, CodingKey {
     case input, rules, audio, extras, outputs, channels
   }

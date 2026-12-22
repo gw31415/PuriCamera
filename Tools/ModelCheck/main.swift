@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import PuriCamera
+import ZIPFoundation
 
 // Synthetic checks for Shared/Models.swift, ModelActions.swift and ModelTransfer.swift.
 // Run with Scripts/check-shared Model. Fixtures copy Arch-chan's moc and texture so the Core accepts them.
@@ -241,6 +242,38 @@ do {
   check(try model(many).actionIDs.count == ModelFile.expressionLimit, "expression count limit")
 }
 
+// Only declared formats are attached, even when another file is referenced.
+do {
+  let dir = try fixture(
+    "smuggle", expressions: [["Name": "w", "File": "voice.wav"], ["Name": "j", "File": "secret.json"]],
+    motions: ["Tap": [["File": "run.sh"]]], files: ["secret.json": "{}"], junk: true,
+    extraReferences: ["DisplayInfo": "secret.json"])
+  let f = try ModelFile.install(dir)
+  let stored = listing(f.meta.deletingLastPathComponent())
+  check(
+    f.extras.isEmpty && f.display == nil && stored.isDisjoint(with: ["voice.wav", "run.sh", "secret.json"]),
+    "unrelated referenced files are not stored \(stored)")
+  try fm.removeItem(at: f.meta.deletingLastPathComponent())
+}
+
+// Attached files must have the shape of their format.
+do {
+  let dir = try fixture(
+    "shape", expressions: [["Name": "e", "File": "e.exp3.json"]],
+    motions: ["Tap": [["File": "m.motion3.json"]]],
+    files: ["e.exp3.json": "{}", "m.motion3.json": json(["private": 1]), "bad.cdi3.json": "not json"],
+    extraReferences: ["DisplayInfo": "bad.cdi3.json"])
+  let f = try model(dir)
+  check(f.extras.isEmpty && f.display == nil, "misshapen attachments are excluded")
+}
+
+/// Install and adopt, leaving a committed library entry.
+func adopted(_ source: URL) throws -> ModelFile {
+  let studio = Studio(files: [], current: Profile())
+  try studio.registerModel(try ModelFile.install(source))
+  return studio.files[0]
+}
+
 // Install, replacement and rollback
 let good = expression([(axis, 1, "Add")]), changed = expression([(axis, 2, "Add")])
 func variant(_ folder: String, _ text: String) throws -> URL {
@@ -266,7 +299,10 @@ do {
       ".title", "model.model3.json", "m.moc3", "m.physics3.json", "m.cdi3.json", "tex", "tex/t.png",
       "x.exp3.json",
     ], "only referenced files are stored \(listing(a.meta.deletingLastPathComponent()))")
+  check(!ModelFile.scan().contains { $0.id == a.id }, "unconfirmed candidate is not listed")
   check(try studio.registerModel(a) == .added, "register adds")
+  let kept = studio.files[0].meta
+  check(ModelFile.scan().contains { $0.id == a.id }, "confirmed model is listed")
   check(try studio.registerModel(try ModelFile.install(first)) == .unchanged, "same content is unchanged")
   check(entries(library).count == 1, "duplicate stage is removed")
 
@@ -277,7 +313,7 @@ do {
   check(b.id == a.id && b.manifest != a.manifest, "extras change the manifest only")
   check(try studio.registerModel(b) == .replaced, "changed extras replace")
   check(studio.files.count == 1 && studio.files[0].manifest == b.manifest, "catalog holds the new copy")
-  check(studio.files[0].meta == a.meta && engines == 1, "replaced in place and engine refreshed")
+  check(studio.files[0].meta == kept && engines == 1, "replaced in place and engine refreshed")
   check(entries(library).count == 1, "no leftovers after replacement")
 
   let c = try ModelFile.install(first)
@@ -287,13 +323,38 @@ do {
     check(false, "broken replacement throws")
   } catch { check(true, "broken replacement throws") }
   check(studio.files[0].manifest == b.manifest, "catalog keeps the previous copy")
-  check((try? ModelFile(a.meta))?.manifest == b.manifest, "library keeps the previous copy")
+  check((try? ModelFile(kept))?.manifest == b.manifest, "library keeps the previous copy")
   check(entries(library).count == 1 && engines == 1, "no leftovers after rollback")
 
   do {
     _ = try ModelFile.install(first, expected: "other")
     check(false, "wrong identifier is refused")
   } catch { check(entries(library).count == 1, "wrong identifier is refused without leftovers") }
+}
+
+// Two copies left by an interrupted replacement: the later import wins.
+do {
+  let previous = ModelFile.environment.library
+  ModelFile.environment.library = run.appendingPathComponent("duplicates")
+  defer { ModelFile.environment.library = previous }
+  let older = try adopted(first), newer = try adopted(second)
+  for (file, age) in [(older, 100.0), (newer, 10.0)] {
+    try fm.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-age)],
+      ofItemAtPath: file.meta.deletingLastPathComponent().path)
+  }
+  check(ModelFile.scan().first { $0.id == newer.id }?.manifest == newer.manifest, "newest duplicate wins")
+
+  // A candidate left by an earlier process is discarded; another hidden directory is not.
+  let lib = ModelFile.environment.library!
+  let leftover = lib.appendingPathComponent(".\(UUID().uuidString)_\(UUID().uuidString).candidate")
+  try fm.copyItem(at: older.meta.deletingLastPathComponent(), to: leftover)
+  let unrelated = lib.appendingPathComponent(".notes.candidate")
+  try fm.createDirectory(at: unrelated, withIntermediateDirectories: true)
+  check(ModelFile.scan().first { $0.id == newer.id }?.manifest == newer.manifest, "interrupted copy never wins")
+  check(
+    !fm.fileExists(atPath: leftover.path) && fm.fileExists(atPath: unrelated.path),
+    "only the interrupted candidate is removed")
 }
 
 // Transfer: route packets between two isolated studios
@@ -310,7 +371,7 @@ do {
 
   /// Returns after the offer settles. `interrupt` runs on `work` before the first chunk.
   func transfer(
-    phoneFiles: [ModelFile], interrupt: (() -> Void)? = nil
+    phoneFiles: [ModelFile], manual: Bool = false, interrupt: (() -> Void)? = nil
   ) -> Bool {
     var interrupt = interrupt
     work.sync {
@@ -339,28 +400,245 @@ do {
       }
       phone.send = { p in work.async { mac.receive(p) } }
       phone.announce()
+      // Queued behind the announcement, as a confirmation in the Mac's model list would be.
+      if manual { work.async { mac.syncMissing(new.id) } }
     }
     Thread.sleep(forTimeInterval: 0.05)
     return wait("transfer") { mac.transfer == nil && (phone.transfer == nil || interrupt == nil) }
   }
 
-  check(transfer(phoneFiles: []), "new model offer completes")
+  check(transfer(phoneFiles: []), "new model offer completes without negotiated extras")
   check(work.sync { phone.files.first?.manifest == new.manifest }, "phone receives a missing model")
+  work.sync {
+    let sparse = Capabilities(rules: 0, audio: 0, extras: 0)
+    let probe = Studio(files: [], current: Profile())
+    probe.negotiate(sparse)
+    var catalog: Catalog?
+    probe.send = { packet in
+      if let bytes = packet.image { catalog = try? JSONDecoder().decode(Catalog.self, from: bytes) }
+    }
+    probe.announce()
+    check(catalog != nil && catalog?.profile.v2 == nil && catalog?.manifests == nil,
+      "unsupported settings and manifests stay local")
+    check(probe.projected(probe.current).v2 == nil && probe.current.v2 != nil,
+      "legacy rendering preserves the draft")
+    let incoming = Catalog(profile: Profile(), ids: [new.id], manifests: [new.id: old.manifest])
+    probe.receive(Packet(kind: "studio", image: try! JSONEncoder().encode(incoming)))
+    check(probe.remoteManifests.isEmpty, "ignore unnegotiated manifests")
+    probe.send = nil
+    check(probe.projected(probe.current).v2 != nil, "standalone restores expression settings")
+    mac.negotiate(.local)
+    phone.negotiate(.local)
+  }
   try fm.removeItem(at: phoneLibrary)
   ModelFile.environment.library = phoneLibrary
-  let fresh = try ModelFile.install(first)
+  let fresh = try adopted(first)
 
   check(!Studio.needsTransfer(new, remote: [new.id], manifests: [:]), "legacy peer is not re-sent")
   check(Studio.needsTransfer(new, remote: [new.id], manifests: [new.id: fresh.manifest]), "differing manifest is sent")
   check(!Studio.needsTransfer(new, remote: [new.id], manifests: [new.id: new.manifest]), "equal manifest is not sent")
 
-  check(transfer(phoneFiles: [fresh], interrupt: { phone.resetTransfer(); mac.resetTransfer() }), "interrupted offer ends")
+  check(transfer(phoneFiles: [fresh]), "differing manifest is announced")
+  check(
+    work.sync { phone.files.map(\.manifest) == [old.manifest] }
+      && (try? ModelFile(fresh.meta))?.manifest == old.manifest,
+    "differing extras are not replaced automatically")
+
+  check(transfer(phoneFiles: [fresh], manual: true, interrupt: { phone.resetTransfer(); mac.resetTransfer() }), "interrupted offer ends")
   check((try? ModelFile(fresh.meta))?.manifest == old.manifest, "interruption keeps the existing model")
 
-  check(transfer(phoneFiles: [fresh]), "update offer completes")
+  check(transfer(phoneFiles: [fresh], manual: true), "update offer completes")
   check(work.sync { phone.files.map(\.manifest) == [new.manifest] }, "phone adopts changed extras")
   check((try? ModelFile(fresh.meta))?.manifest == new.manifest, "library holds changed extras")
   check(entries(phoneLibrary).count == 1, "no leftovers after transfer")
+
+  // A peer without manifests, as v0.1, keeps its copy even on request.
+  work.sync {
+    mac.resetTransfer()
+    mac.send = { _ in }
+    mac.remoteIDs = [new.id]
+    mac.remoteManifests = [:]
+    mac.syncMissing(new.id)
+  }
+  check(work.sync { mac.transfer == nil }, "legacy peer is not offered a replacement")
+
+  // The iPhone gains its own copy while a missing model is on the way.
+  check(
+    work.sync {
+      mac.remoteIDs = []
+      let t = ModelTransfer(new.id)
+      t.expected = new.manifest
+      t.replacing = ""
+      let before = mac.offerIsCurrent(t)
+      mac.remoteIDs = [new.id]
+      mac.remoteManifests = [new.id: old.manifest]
+      return before && !mac.offerIsCurrent(t)
+    }, "offer for a missing model stops when the phone gains its own copy")
+  let late = try ModelFile.install(first)
+  work.sync {
+    phone.resetTransfer()
+    phone.send = { _ in }
+    let t = ModelTransfer(late.id)
+    t.expected = late.manifest
+    phone.files = [try! ModelFile(fresh.meta)]
+    phone.transfer = t
+    phone.remoteIDs = [late.id]
+    phone.remoteManifests = [late.id: late.manifest]
+    phone.completeReceipt(t, .success(late))
+  }
+  check(work.sync { phone.files.map(\.manifest) == [new.manifest] }, "local copy made meanwhile is kept")
+  check(entries(phoneLibrary).count == 1, "refused receipt is deleted")
+
+  work.sync {
+    phone.resetTransfer()
+    phone.remoteIDs = [new.id]
+    phone.files = []
+    phone.send = { _ in }
+    phone.acceptOffer(Packet(kind: "modelStart", id: UUID(), hash: new.id, seq: 1 << 40))
+  }
+  check(work.sync { phone.transfer == nil }, "oversized offer is refused")
+  work.sync { phone.files = [try! ModelFile(fresh.meta)] }
+
+  // An offer that became obsolete mid-stream ends on both sides at once.
+  work.sync {
+    for peer in [mac, phone] {
+      peer.resetTransfer()
+      peer.failedModels.removeAll()
+    }
+    phone.files = []
+    phone.remoteIDs = [new.id]
+    phone.remoteManifests = [new.id: new.manifest]
+    mac.remoteIDs = []
+    mac.remoteManifests = [:]
+    mac.catalogReady = true
+    mac.send = { p in
+      work.async {
+        if p.kind == "modelStart" {
+          // The iPhone's copy appears after it accepted, before the Mac reads the first request.
+          phone.acceptOffer(p)
+          mac.remoteIDs = [new.id]
+          mac.remoteManifests = [new.id: old.manifest]
+        }
+        if p.kind == "modelError" { phone.receiveTransfer(p) }
+      }
+    }
+    phone.send = { p in work.async { mac.receive(p) } }
+    mac.syncMissing()
+  }
+  check(
+    wait("cancel") { mac.transfer == nil && phone.transfer == nil },
+    "obsolete offer is cancelled remotely")
+
+  // A replacement is bound to the copy it was made against.
+  ModelFile.environment.library = run.appendingPathComponent("other")
+  let other = try adopted(first)
+  ModelFile.environment.library = phoneLibrary
+  func offer(replacing: String?, local: [ModelFile]) -> Bool {
+    work.sync {
+      phone.resetTransfer()
+      phone.send = { _ in }
+      phone.files = local
+      phone.remoteIDs = [new.id]
+      phone.remoteManifests = [new.id: new.manifest]
+      phone.acceptOffer(
+        Packet(kind: "modelStart", id: UUID(), hash: new.id, seq: 1, replacing: replacing))
+      let accepted = phone.transfer != nil
+      phone.resetTransfer()
+      return accepted
+    }
+  }
+  check(offer(replacing: other.manifest, local: [other]), "offer against the current copy is accepted")
+  check(!offer(replacing: "", local: [other]), "offer for a missing model keeps a new local copy")
+  check(!offer(replacing: "stale", local: [other]), "offer against another copy is refused")
+  check(offer(replacing: "", local: []), "offer for a missing model is accepted")
+  check(offer(replacing: nil, local: []), "legacy offer is accepted")
+  check(!offer(replacing: nil, local: [other]), "unconfirmed offer keeps local extras")
+  let legacy = try JSONDecoder().decode(
+    Packet.self, from: JSONEncoder().encode(Packet(kind: "modelStart")))
+  check(legacy.replacing == nil, "absent field stays absent")
+
+  // A confirmation made against a copy that has since changed sends nothing.
+  work.sync {
+    mac.resetTransfer()
+    mac.failedModels.removeAll()
+    mac.send = { _ in }
+    mac.catalogReady = true
+    mac.remoteIDs = [new.id]
+    mac.remoteManifests = [new.id: old.manifest]
+    mac.syncMissing(new.id, confirmed: "seen")
+  }
+  check(work.sync { mac.transfer == nil }, "outdated confirmation is not sent")
+  check(
+    work.sync {
+      mac.syncMissing(new.id, confirmed: old.manifest)
+      let bound = mac.transfer?.replacing == old.manifest
+      mac.resetTransfer()
+      return bound
+    }, "current confirmation is bound to the seen copy")
+  work.sync { phone.files = [try! ModelFile(fresh.meta)] }
+
+  // Files added to the library after install never reach the wire.
+  let sourceDir = new.meta.deletingLastPathComponent()
+  try fm.createDirectory(at: sourceDir.appendingPathComponent("logs"), withIntermediateDirectories: true)
+  for name in ["voice.wav", ".diagnostic", "private.json", "tex/extra.png", "logs/a.log"] {
+    try Data("private".utf8).write(to: sourceDir.appendingPathComponent(name))
+  }
+  try fm.createSymbolicLink(at: sourceDir.appendingPathComponent("link"), withDestinationURL: run)
+  var wire = Data()
+  ModelFile.environment.library = run.appendingPathComponent("wire-phone")
+  work.sync {
+    for peer in [mac, phone] {
+      peer.resetTransfer()
+      peer.failedModels.removeAll()
+    }
+    phone.files = []
+    phone.remoteIDs = [new.id]
+    phone.remoteManifests = [new.id: new.manifest]
+    mac.send = { p in
+      work.async {
+        if p.kind == "modelStart" { phone.acceptOffer(p) }
+        if p.kind == "modelData", let t = phone.transfer {
+          wire.append(p.image!)
+          try? phone.receiveChunk(p, t)
+        }
+      }
+    }
+    phone.send = { p in work.async { mac.receive(p) } }
+    phone.announce()
+  }
+  Thread.sleep(forTimeInterval: 0.05)
+  check(wait("wire") { mac.transfer == nil && phone.transfer == nil }, "modified library transfers")
+  ModelFile.environment.library = phoneLibrary
+  let sent = run.appendingPathComponent("wire.zip")
+  try work.sync { wire }.write(to: sent)
+  let paths = Set(
+    try Archive(url: sent, accessMode: .read).filter { $0.type != .directory }.map(\.path))
+  check(
+    paths == [
+      ".title", "model.model3.json", "m.moc3", "m.physics3.json", "m.cdi3.json", "tex/t.png",
+      "x.exp3.json",
+    ], "wire holds only verified references \(paths)")
+
+  // Stale or unreadable references fail the export and leave the library as it is.
+  let extra = sourceDir.appendingPathComponent("x.exp3.json")
+  let out = run.appendingPathComponent("out.zip")
+  let original = try Data(contentsOf: extra)
+  func refused(_ label: String) {
+    let before = listing(sourceDir)
+    do {
+      try new.archive(to: out)
+      check(false, label)
+    } catch { check(!fm.fileExists(atPath: out.path) && listing(sourceDir) == before, label) }
+  }
+  try Data(good.utf8).write(to: extra)
+  refused("stale extra is not sent")
+  try Data("{}".utf8).write(to: extra)
+  refused("invalid extra is not sent")
+  try fm.removeItem(at: extra)
+  refused("missing extra is not sent")
+  try original.write(to: extra)
+  try Data("/Users/someone/private".utf8).write(to: sourceDir.appendingPathComponent(".title"))
+  check(try ModelFile(new.meta).name == "model", "path-like title is ignored")
 
   // A verified receipt that the Mac no longer advertises is discarded.
   let stale = try ModelFile.install(first)
@@ -368,6 +646,7 @@ do {
     phone.send = { _ in }
     let t = ModelTransfer(stale.id)
     t.expected = new.manifest
+    t.previous = new.manifest
     phone.transfer = t
     phone.remoteIDs = [stale.id]
     phone.remoteManifests = [stale.id: new.manifest]

@@ -24,9 +24,35 @@ final class MicrophoneModel: ObservableObject {
   func retry() { work.async { Microphone.shared.refresh() } }
 }
 
+/// A name over its wrapping state, compact at any Dynamic Type size.
+struct StatusRow: View {
+  let name: String
+  let detail: String
+  let icon: String?
+  init(_ name: String, _ detail: String, icon: String? = nil) {
+    self.name = name
+    self.detail = detail
+    self.icon = icon
+  }
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      if let icon { Image(systemName: icon).accessibilityHidden(true) }
+      VStack(alignment: .leading, spacing: 2) {
+        Text(name)
+        Text(detail).font(.subheadline).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
 /// Input selection, the explicit trial demand and this device's consent and learning.
 /// Opening the page alone records nothing.
 struct MicrophoneSettings: View {
+  /// Off when opened from the expression page, so the two pages do not stack endlessly.
+  var linksToExpression = true
   @ObservedObject private var model = MicrophoneModel.shared
   #if os(iOS)
     private let phone = true
@@ -44,10 +70,7 @@ struct MicrophoneSettings: View {
       })
   }
   private func device(_ name: String, _ available: Bool, _ reason: String) -> some View {
-    LabeledContent(name) {
-      Label(reason, systemImage: available ? "checkmark.circle" : "mic.slash")
-        .foregroundStyle(available ? .primary : .secondary)
-    }
+    StatusRow(name, reason, icon: available ? "checkmark.circle" : "mic.slash")
   }
 
   var body: some View {
@@ -88,7 +111,7 @@ struct MicrophoneSettings: View {
         }
       }
       Section {
-        LabeledContent("状態", value: model.status.message)
+        StatusRow("状態", model.status.message)
         device(
           phone ? "iPhone" : "Mac", model.status.localAvailable, model.status.localReason)
         if phone {
@@ -106,6 +129,13 @@ struct MicrophoneSettings: View {
         Text("試用はこの画面を閉じると終了します。学習は、この端末のマイクが入力元として使用中のときに行えます。")
       }
       AudioDeviceSettings()
+      if linksToExpression {
+        Section {
+          NavigationLink("声の推論と表情の設定") { ExpressionPage() }
+        } footer: {
+          Text("口の開きに使う音声の割合や、声を使う推論は「表情」で調整します。")
+        }
+      }
     }
     .formStyle(.grouped)
     .onDisappear { model.trial(false) }

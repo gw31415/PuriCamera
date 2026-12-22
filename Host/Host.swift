@@ -65,6 +65,8 @@ final class Path {
   var gpuTime = 0.0
   var hold = 0.0
   var waiting: Int64?, sequence: UInt64 = 0
+  // Idle candidates skip the camera wait but may own phone subscriptions before the ACK.
+  var canDiscardCandidate: Bool { waiting == nil && !commitSent }
   init(_ m: Mode) { mode = m }
   func close() {
 
@@ -141,12 +143,14 @@ final class Session {
       candidate = nil
       r.close()
       if let a = active {
-        a.link?.send(Packet(kind: "commit", id: a.id))
-        // The iPhone may have switched to the candidate already and drops its subscriptions
-        // on every commit, so announce this route and subscribe again.
-        if r.commitSent || r.idleStart {
+        // Without a candidate commit the iPhone never left this route. After one it may have,
+        // and every commit drops its subscriptions, so announce this route again.
+        if r.commitSent {
+          a.link?.send(Packet(kind: "commit", id: a.id))
           Studio.shared.attach(
             { [weak a] packet in a?.link?.send(packet) }, session: a.id, peer: a.capabilities)
+          // The Mac keeps its session, so attaching does not announce the microphone.
+          Microphone.shared.reannounce()
         }
         if !paused { armStall() }
       }
@@ -256,7 +260,7 @@ final class Session {
       if camera.idle && !r.idleStart, r.link?.c.state == .ready {
         r.idleStart = true
         r.link?.send(Packet(kind: "pause"))
-        r.link?.send(Packet(kind: "commit", id: r.id))
+        sendCommit(r)
       }
       return
     }
@@ -289,11 +293,15 @@ final class Session {
   }
   func received() {
     if let r = candidate, let w = r.waiting, !r.commitSent, camera.ack >= w {
-      r.commitSent = true
-      r.link?.send(Packet(kind: "commit", id: r.id))
+      sendCommit(r)
     } else if active != nil && !paused {
       armStall()
     }
+  }
+  private func sendCommit(_ r: Path) {
+    guard !r.commitSent else { return }
+    r.commitSent = true
+    r.link?.send(Packet(kind: "commit", id: r.id))
   }
   func commit(_ r: Path) {
     guard r === candidate, r.link?.dead == false else { return }
@@ -340,7 +348,7 @@ final class Session {
     }
     guard p.id == r.id else { return }
     if p.kind == "ready", r === candidate, r.idleStart {
-      r.link?.send(Packet(kind: "commit", id: r.id))
+      sendCommit(r)
       return
     }
     if p.kind == "request", r === active {

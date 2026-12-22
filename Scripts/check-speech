@@ -1,0 +1,20 @@
+#!/bin/bash
+# Optional synthetic speech comparison. Both rates use the same installed Japanese voice.
+# say writes files without playback. The microphone is never opened.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .build
+speech=$(mktemp -d "$PWD/.build/speech.XXXXXXXX")
+trap 'rm -rf "$speech"' EXIT
+synthesize() {
+  /usr/bin/say -v Kyoko -r "$2" -o "$speech/$1.aiff" "$3"
+  /usr/bin/afconvert -c 1 -f WAVE -d LEI16@16000 "$speech/$1.aiff" "$speech/$1.wav"
+}
+for item in Aあ Iい Uう Eえ Oお; do
+  letter=${item:0:1}
+  kana=${item:1}
+  synthesize "$letter-125" 125 "${kana}ーーーーーーーーー"
+  synthesize "$letter-152" 152 "${kana}ーーーーーーーーーーー"
+done
+synthesize japanese 155 "こんにちは。あいうえお。今日はいいお天気ですね。"
+PURI_SPEECH_FIXTURES="$speech" Scripts/check-shared Speech

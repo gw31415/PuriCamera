@@ -71,6 +71,9 @@ struct Packet: Codable {
   var capabilities: Capabilities?
   var input: WireInput?
   var audioLease: Data?
+  /// modelStart: the receiver's copy the sender means to replace, as an attached-file manifest.
+  /// Empty or absent on a new install. Legacy peers cannot replace an existing copy.
+  var replacing: String?
 }
 final class Link {
   let c: NWConnection

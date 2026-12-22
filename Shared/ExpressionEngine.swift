@@ -52,6 +52,13 @@ struct ExpressionEngine {
     }
   }
 
+  /// Common channels each style or event estimate strengthens.
+  private static let effects: [(String, [String])] = [
+    (InferenceChannel.smile, ["face.smile"]), (InferenceChannel.surprise, ["face.surprise"]),
+    (InferenceChannel.confusion, ["face.confusion"]),
+    (InferenceChannel.laugh, ["face.smile", "face.eyeLSmile", "face.eyeRSmile"]),
+  ]
+
   /// Neutral pose of the fourteen standard channels: eyes open, everything else at rest.
   static let neutral: [String: Float] = Dictionary(uniqueKeysWithValues: Channel.all.map { ($0.id, $0.eye ? 1 : 0) })
 
@@ -91,7 +98,7 @@ struct ExpressionEngine {
     let next = Generation(session: input.sessionID, epoch: input.epoch)
     guard order.accept(input) else { return false }
     let gap = stamp.map { max(0, Double(t - $0) / 1e6) } ?? 0
-    if generation != next { regenerate(t) }
+    if generation != next { regenerate(t, gap: gap) }
     if let voice, voice != (input.audioEpoch, input.audioSource) { revoice(settings) }
     voice = (input.audioEpoch, input.audioSource)
     generation = next
@@ -102,7 +109,7 @@ struct ExpressionEngine {
 
   /// The input source changed. Nothing measured by the previous source is held, no effect
   /// carries over and the filter derivative history starts again.
-  private mutating func regenerate(_ t: Int64) {
+  private mutating func regenerate(_ t: Int64, gap: Double) {
     // Fresh filters: neither a position nor a held gaze of the old source survives.
     let initial = ExpressionEngine()
     head = initial.head
@@ -116,7 +123,10 @@ struct ExpressionEngine {
     nod = 0
     audioOpen.reset()
     // With no earlier face there is nothing to cross-fade from, so the first one is immediate.
-    lostAt = held == nil ? nil : t - Int64(Timing.hold * 1e6)
+    // A loss already under way keeps its age, so a faded pose never comes back. The age is
+    // carried as a duration because a new source may count time from another origin.
+    let age = lostAt.flatMap { since in stamp.map { Double($0 - since) / 1e6 + gap } } ?? max(Timing.hold, gap)
+    lostAt = held == nil ? nil : t - Int64(age * 1e6)
     resume = nil
     hadFace = false
   }
@@ -127,7 +137,7 @@ struct ExpressionEngine {
     nod = 0
     audioOpen.reset()
     for g in settings.gestures
-    where ["audio.", "face.mouthOpen", "ParamMouthOpenY"].contains(where: { g.input.hasPrefix($0) }) {
+    where ["audio.", "inference.", "face.mouthOpen", "ParamMouthOpenY"].contains(where: { g.input.hasPrefix($0) }) {
       gestures[g.id] = nil
     }
   }
@@ -162,8 +172,10 @@ struct ExpressionEngine {
     //    count as a loss, which covers a route change or a stalled queue.
     var reseed = false
     if present {
-      if lostAt != nil || (hadFace && gap > Timing.hold) {
-        resume = (lostAt != nil ? lost(t) : held ?? [:], t)
+      // Skipped frames age the last pose just as observed loss does.
+      if lostAt == nil, hadFace, gap > Timing.hold { lostAt = t - Int64(gap * 1e6) }
+      if lostAt != nil {
+        resume = (lost(t), t)
         lostAt = nil
         reseed = true
       }
@@ -254,6 +266,36 @@ struct ExpressionEngine {
     }
     var lip = audio
     lip?.open = audioOpen.value ?? audio?.open ?? 0
+    // Estimates apply after smoothing, so no engine state outlives their expiry.
+    var estimated = [String: Float]()
+    if var refined = lip {
+      let measuredClose = refined.close
+      LipSync.refine(&refined, values, input.confidence)
+      lip = refined
+      if refined.close > measuredClose {
+        pose["face.lipClose"] = max(pose["face.lipClose"] ?? 0, refined.close)
+        estimated["face.lipClose"] = input.confidence[InferenceChannel.lipClose]
+      }
+    }
+    // Lip shape: the face keeps all but the audio share while it is tracked.
+    if audio != nil, (values["audio.speech"] ?? 0) >= 0.6 {
+      for (source, id) in [(InferenceChannel.lipRound, "face.lipRound"), (InferenceChannel.lipWidth, "face.lipWidth")] {
+        guard let p = LipSync.proposal(source, values, input.confidence) else { continue }
+        let kept = pose[id] == nil ? 0 : weight * (1 - unit(s.lipSync))
+        let old = pose[id] ?? 0
+        pose[id] = old + (p.value - old) * p.confidence * (1 - kept)
+        estimated[id] = p.confidence
+      }
+    }
+    // Overlapping effects take the stronger one per part; a measured smile is never lowered.
+    for (source, targets) in Self.effects {
+      guard let p = LipSync.proposal(source, values, input.confidence) else { continue }
+      for id in targets where p.value > (pose[id] ?? 0) {
+        pose[id] = p.value
+        estimated[id] = p.confidence
+      }
+    }
+    let sigh = LipSync.proposal(InferenceChannel.sigh, values, input.confidence)?.value ?? 0
     let heard = pose["face.mouthOpen"] != nil || audio != nil
     let open = LipSync.opening(face: pose["face.mouthOpen"] ?? 0, faceWeight: pose["face.mouthOpen"] == nil ? 0 : (1 - unit(s.lipSync)) * weight,
                                faceClose: pose["face.lipClose"], audio: lip)
@@ -273,15 +315,14 @@ struct ExpressionEngine {
         $0.id != g.id && $0.group == g.group && (next[$0.id]?.phase ?? gestures[$0.id]?.phase) == .active
       }
       let facial = ExpressionChannel.dictionary[g.input]?.followsFace == true
-      let permitted = !facial || allow
-      if !permitted { state.cancelHold() }
+      if !allow { state.cancelHold() }
       // Two can only run at once after the settings regroup them; the earlier one keeps the group.
       if !g.group.isEmpty, s.gestures.contains(where: { $0.id != g.id && $0.group == g.group && next[$0.id]?.phase == .active }) {
         state.yield(at: t)
       }
       // A stale face sample must not keep a facial gesture running after the loss.
       let seen = pose[g.input] ?? (facial && !present ? nil : values[g.input])
-      state.step(g, input: seen, at: t, dt: dt, allow: permitted && !busy)
+      state.step(g, input: seen, at: t, dt: dt, allow: allow && !busy)
       next[g.id] = state
       out.gestures[g.id] = state.fade
       if !g.action.isEmpty { out.actions[g.action, default: 0] = max(out.actions[g.action] ?? 0, state.fade) }
@@ -289,7 +330,7 @@ struct ExpressionEngine {
     gestures = next
     for (name, action) in s.actions {
       // "manual.always" is the user's explicit, constant choice. Nothing sets it by default.
-      let amount = name == "manual.always" ? 1 : pose[name] ?? (present || name.hasPrefix("audio.") ? values[name] : nil)
+      let amount = name == "manual.always" ? 1 : pose[name] ?? (present || name.hasPrefix("audio.") || name.hasPrefix("inference.") ? values[name] : nil)
       if let v = amount, !action.isEmpty { out.actions[action] = max(out.actions[action] ?? 0, unit(v)) }
     }
     if present, weight >= 0.5, age! <= Timing.maxFaceAge / 2 {
@@ -302,7 +343,13 @@ struct ExpressionEngine {
       out.confidence[id] = present ? unit(input.confidence[id] ?? 1) : 0
       out.validity[id] = present ? .valid : held == nil ? .missing : lostFor >= Timing.decay ? .expired : .interrupted
     }
-    for (id, v) in values where ExpressionChannel.dictionary[id]?.kind == .audio {
+    for (id, c) in estimated {
+      out.confidence[id] = unit(c)
+      out.validity[id] = .valid
+    }
+    for (id, v) in values {
+      let kind = ExpressionChannel.dictionary[id]?.kind
+      guard kind == .audio || kind == .inferred else { continue }
       out.values[id] = v
       out.confidence[id] = unit(input.confidence[id] ?? 1)
       out.validity[id] = .valid
@@ -314,7 +361,9 @@ struct ExpressionEngine {
         out.validity[id] = .missing
       }
     }
-    out.values["ParamBreath"] = breath
+    out.values["ParamBreath"] = max(breath, sigh)
+    // While a sigh drives the breath, the idle motion hands the parameter over.
+    if sigh > 0 { out.tracked.insert("ParamBreath") }
     out.values["idle.saccadeX"] = saccade.x
     out.values["idle.saccadeY"] = saccade.y
     out.values["idle.nod"] = nod

@@ -129,7 +129,9 @@ final class PoseEngine {
   /// only the opening is assisted by audio (§5); everything else stays as it was.
   private func legacy(_ input: InputFrame, _ profile: Profile) -> [Float] {
     // Without a face only the voice remains; it must not be discarded with the face channels.
-    var raw = input.values.filter { $0.value.isFinite && (input.faceTime != nil || $0.key.hasPrefix("audio.")) }
+    var raw = input.values.filter {
+      $0.value.isFinite && (input.faceTime != nil || $0.key.hasPrefix("audio.") || $0.key.hasPrefix("inference."))
+    }
     // A changed microphone must not inherit the previous one's smoothed opening.
     if let voice, voice != (input.audioEpoch, input.audioSource) {
       previous["ParamMouthOpenY"] = nil
@@ -137,7 +139,8 @@ final class PoseEngine {
     }
     voice = (input.audioEpoch, input.audioSource)
     let share = profile.v2?.lipSync ?? 0.25
-    if let audio = LipSync.audio(raw, input.confidence, share: share) {
+    if var audio = LipSync.audio(raw, input.confidence, share: share) {
+      LipSync.refine(&audio, raw, input.confidence)
       raw["ParamMouthOpenY"] = LipSync.opening(
         face: raw["ParamMouthOpenY"] ?? 0, faceWeight: input.faceTime == nil ? 0 : 1 - unit(share), faceClose: nil,
         audio: audio)

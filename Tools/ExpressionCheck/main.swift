@@ -513,11 +513,53 @@ do {
   handover.settings.gestures = [wink]
   _ = settle(&handover, face(["arkit.eyeBlinkLeft": 1]), 12)
   check(amount(handover.engine.output, "winkL") == 1, "the wink runs before the input source changes")
-  handover.t = 2
   out = handover.step([:], face: false, epoch: 7)
   check(amount(out, "winkL") == 0 && out.faceWeight == 1, "a new source starts without the old effects")
   out = handover.step([:], face: false, epoch: 7)
   check(out.faceWeight < 1, "and without holding the old source's face")
+}
+
+// A new source never brings back a pose that loss or silence has already faded.
+do {
+  let turned = face(["ParamAngleX": 20])
+  let ahead = face()
+  func angle(_ out: ExpressionEngine.Output) -> Float { out.values["ParamAngleX", default: .nan] }
+
+  var tracked = Run()
+  _ = settle(&tracked, turned)
+
+  for found in [false, true] {
+    let name = found ? "with a fresh face" : "without a face"
+
+    var faded = tracked
+    let neutral = settle(&faded, [:], 75, face: false)
+    check(near(angle(neutral), 0), "a long loss rests at neutral")
+    var out = faded.step(found ? ahead : [:], face: found, epoch: 1)
+    check(near(angle(out), 0) && out.faceWeight == 0, "a retry after a long loss stays neutral " + name)
+
+    var silent = tracked
+    out = silent.step(found ? ahead : [:], face: found, dt: 2.5, epoch: 1)
+    check(near(angle(out), 0) && out.faceWeight == 0, "a gap without ticks does not revive the pose " + name)
+
+    var partial = tracked
+    let before = settle(&partial, [:], 9, face: false)
+    out = partial.step(found ? ahead : [:], face: found, epoch: 1)
+    check(angle(before) > 0 && angle(before) < 20 && angle(out) <= angle(before) + 0.001,
+          "a partial fade does not climb back " + name)
+
+    var unticked = tracked
+    _ = settle(&unticked, [:], 6, face: false)
+    out = unticked.step(found ? ahead : [:], face: found, dt: 2.5, epoch: 1)
+    check(near(angle(out), 0), "loss and a later gap add up " + name)
+  }
+
+  var stalled = tracked
+  var out = stalled.step(ahead, dt: 2.5)
+  check(near(angle(out), 0), "a stalled source returns from neutral, not from the old pose")
+
+  var quick = tracked
+  out = quick.step([:], face: false, epoch: 1)
+  check(near(angle(out), 20) && out.faceWeight == 1, "a quick handover still holds the pose")
 }
 
 // MARK: §4 gestures
@@ -560,9 +602,17 @@ do {
   second.action = "b"
   second.group = "voice"
   duo.settings.gestures = [first, second]
-  out = settle(&duo, audio, 12)
+  let speaking = face().merging(audio) { _, b in b }
+  duo.settings.actions = ["audio.level": "direct"]
+  _ = settle(&duo, speaking, 3)
+  out = settle(&duo, audio, 20, face: false)
+  check(amount(out, "a") == 0 && amount(out, "b") == 0 && amount(out, "direct") > 0.5,
+        "loss cancels a pending voice gesture but leaves direct audio actions available")
+  out = settle(&duo, speaking, 8)
+  check(amount(out, "a") == 0 && amount(out, "b") == 0, "voice hold starts only after recovery")
+  out = settle(&duo, speaking, 12)
   check(amount(out, "a") > 0.5 && amount(out, "b") == 0, "only one gesture of a group runs")
-  var quiet = audio
+  var quiet = speaking
   quiet["audio.level"] = 0
   quiet["audio.open"] = 0
   out = settle(&duo, quiet, 12)

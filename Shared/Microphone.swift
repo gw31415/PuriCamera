@@ -3,10 +3,11 @@ import Foundation
 /// The part of AudioCapture the coordinator drives. Capture itself enforces the local opt-in and
 /// the system permission; demand alone never records.
 protocol MicrophoneCapturing: AnyObject {
+  var onStopped: (() -> Void)? { get set }
   var onFeatures: ((Int64, [String: Float], Float) -> Void)? { get set }
   var onAvailability: ((Bool, String) -> Void)? { get set }
   func setDemand(_ active: Bool)
-  func refresh()
+  func refresh(retry: Bool)
 }
 extension AudioCapture: MicrophoneCapturing {}
 
@@ -27,7 +28,9 @@ struct MicrophoneStatus: Equatable {
 /// Every method runs on `work`.
 final class Microphone {
   #if os(iOS)
-    static let shared = Microphone(phone: true, capture: AudioCapture.shared)
+    static let shared = Microphone(
+      phone: true, capture: AudioCapture.shared,
+      voiceShape: { Inference.shared.wantsVoiceShape || Studio.shared.previewWantsVoiceShape })
   #else
     static let shared = Microphone(phone: false, capture: AudioCapture.shared)
   #endif
@@ -39,6 +42,7 @@ final class Microphone {
   private let capture: MicrophoneCapturing
   private let time: () -> Int64
   private let schedule: Schedule
+  private let wantsVoiceShape: () -> Bool
   private let defaults: UserDefaults
   private var session: UUID?
   private var send: ((Packet) -> Void)?
@@ -59,7 +63,7 @@ final class Microphone {
   private var reported: (String, MicrophoneSource?)?
 
   // Mac
-  private var grant: (epoch: UInt64, expires: Int64)?
+  private var grant: (epoch: UInt64, expires: Int64, t1: Int64, shape: Bool)?
   private var revoked: UInt64 = 0
   private var probe: (t1: Int64, t2: Int64)?
   private var recent: [MicrophoneSample] = []
@@ -70,14 +74,17 @@ final class Microphone {
     time: @escaping () -> Int64 = { Int64(now() * 1e6) },
     schedule: @escaping Schedule = { delay, block in
       work.asyncAfter(deadline: .now() + .microseconds(Int(delay)), execute: block)
-    }
+    },
+    voiceShape: @escaping () -> Bool = { Inference.shared.wantsVoiceShape }
   ) {
+    wantsVoiceShape = voiceShape
     self.phone = phone
     self.capture = capture
     self.defaults = defaults
     self.time = time
     self.schedule = schedule
     if phone { status.preferences = MicrophonePreferences(defaults) }
+    capture.onStopped = { [weak self] in self?.captureStopped() }
     capture.onFeatures = { [weak self] time, values, confidence in
       self?.captured(MicrophoneSample(time: time, values: values, confidence: confidence))
     }
@@ -85,7 +92,7 @@ final class Microphone {
     capture.onAvailability = { [weak self] available, reason in
       self?.schedule(0) { self?.localChanged(available, reason) }
     }
-    capture.refresh()
+    capture.refresh(retry: false)
   }
 
   private static let usable = "使用できます"
@@ -121,6 +128,13 @@ final class Microphone {
       publish()
     }
   }
+  /// Mac: after the route is committed again under the same session. The iPhone may have been
+  /// on another session meanwhile and forgotten this end. A running loan is left as it is.
+  func reannounce() {
+    guard !phone else { return }
+    sendStatus(hello: true)
+    if status.trial { sendTrial() }
+  }
   /// Demand of the consumers on the iPhone. The Mac records on the iPhone's grant only.
   func setDemand(_ active: Bool) {
     guard phone, demand != active else { return }
@@ -151,8 +165,8 @@ final class Microphone {
     reconcile()
   }
   /// Explicit retry. One re-evaluation of this device's input; nothing is retried on a timer.
-  func refresh() {
-    capture.refresh()
+  func refresh(retry: Bool = true) {
+    capture.refresh(retry: retry)
     if phone { reconcile() } else { sendStatus() }
   }
 
@@ -210,7 +224,7 @@ final class Microphone {
     accept(m)
   }
   func enrich(_ input: inout InputFrame) {
-    for key in AudioChannel.all {
+    for key in AudioChannel.all + MicrophoneSample.shapeKeys + [InferenceChannel.audioAge] {
       input.values[key] = nil
       input.confidence[key] = nil
     }
@@ -220,15 +234,50 @@ final class Microphone {
     var at = input.captureTime
     if let face = input.faceTime, abs(face - at) <= MicrophoneTiming.expiry { at = face }
     // The manual correction is applied here and nowhere else.
-    guard let sample = timeline.value(at: at - Int64(status.preferences.trim) * 1000) else { return }
+    guard let latest = timeline.samples.last else { return }
+    // Advance only through audio already available after the face timestamp.
+    // When audio lags, keep the original target so confidence still decays to expiry.
+    let advance = max(0, min(input.captureTime, latest.time) - at)
+    let trim = max(-advance, Int64(status.preferences.trim) * 1000)
+    guard let sample = timeline.value(at: at - trim), let origin = timeline.origin(at: at - trim)
+    else { return }
+    // A delayed sample becomes due later. Advancing to newer audio does not age it.
+    input.values[InferenceChannel.audioAge] =
+      Float(max(0, input.captureTime - origin - max(0, trim))) / 1e6
     for (key, value) in sample.values {
       input.values[key] = value
       input.confidence[key] = sample.confidence
     }
   }
 
+  /// An existing Mac loan can serve both consumers. A preview-only estimate must never
+  /// enter the live providers or leave the phone, even while a previous grant expires.
+  static func inferLive(_ input: inout InputFrame, using inference: Inference) {
+    if input.audioSource == "mac", !inference.wantsVoiceShape {
+      for key in MicrophoneSample.shapeKeys {
+        input.values[key] = nil
+        input.confidence[key] = nil
+      }
+    }
+    inference.process(&input)
+  }
+
   // MARK: Capture events
 
+  private func captureStopped() {
+    // Normal deselection already cleared current/grant. A device restart, however,
+    // must invalidate the same source even if its availability and name are unchanged.
+    if phone {
+      guard current == .iphone else { return }
+      timeline.reset()
+      epoch += 1
+    } else if let grant {
+      revoked = max(revoked, grant.epoch)
+      // stopLoan clears the grant before dropping demand. Capture is already stopped.
+      stopLoan()
+      schedule(0) { [weak self] in self?.sendStatus() }
+    }
+  }
   private func localChanged(_ available: Bool, _ reason: String) {
     status.localAvailable = available
     status.localReason = reason
@@ -256,6 +305,13 @@ final class Microphone {
     guard time() < grant.expires else {
       expire()
       return
+    }
+    var sample = sample
+    // Estimated here, on the device with the microphone, only while the grant asks for it.
+    if grant.shape, sample.confidence >= 0.5 {
+      for (id, value) in VoiceShape.estimate(sample.values) {
+        sample.values[InferenceChannel.remote(id)] = value
+      }
     }
     recent.append(sample)
     if recent.count > MicrophoneTiming.history { recent.removeFirst() }
@@ -335,7 +391,9 @@ final class Microphone {
     }
     issued = at
     loan = (epoch, at + MicrophoneTiming.lease + MicrophoneTiming.margin)
-    return MicrophoneGrant(session: session, epoch: epoch, anchor: anchor.remote, t1: at)
+    return MicrophoneGrant(
+      session: session, epoch: epoch, anchor: anchor.remote, t1: at,
+      voiceShape: wantsVoiceShape() ? VoiceShape.version : nil)
   }
   /// Runs only while the Mac is selected; sends nothing when ordinary traffic already renews.
   private func renew(_ token: Int) {
@@ -373,8 +431,11 @@ final class Microphone {
     anchor = (m.t3, at)
     clock.add(t1: m.t1, t2: m.t2, t3: m.t3, t4: at)
     guard let offset = clock.offset else { return }
+    let shape = wantsVoiceShape()
     for var sample in m.samples where sample.valid {
       sample.time -= offset
+      // Estimates nobody asked for are not kept.
+      if !shape { Self.strip(&sample) }
       timeline.add(sample)
     }
     if !receiving {
@@ -419,7 +480,13 @@ final class Microphone {
     }
     if grant?.epoch != m.epoch { recent.removeAll() }
     let starting = grant == nil
-    grant = (m.epoch, max(expires, grant?.epoch == m.epoch ? grant!.expires : 0))
+    // A reordered older grant does not change what was asked for.
+    let held = grant?.epoch == m.epoch ? grant : nil
+    let newer = m.t1 >= (held?.t1 ?? .min)
+    grant = (
+      m.epoch, max(expires, held?.expires ?? 0), max(m.t1, held?.t1 ?? m.t1),
+      newer ? m.voiceShape == VoiceShape.version : held!.shape)
+    if grant?.shape == false { for i in recent.indices { Self.strip(&recent[i]) } }
     expiry += 1
     let token = expiry
     schedule(grant!.expires - at) { [weak self] in
@@ -427,6 +494,9 @@ final class Microphone {
       self.expire()
     }
     if starting { capture.setDemand(true) }
+  }
+  private static func strip(_ sample: inout MicrophoneSample) {
+    for key in MicrophoneSample.shapeKeys { sample.values[key] = nil }
   }
   private func expire() {
     guard grant != nil else { return }

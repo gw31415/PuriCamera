@@ -2,12 +2,17 @@ import Foundation
 @testable import PuriCamera
 
 final class SimulatedCapture: MicrophoneCapturing {
+  var onStopped: (() -> Void)?
   var onFeatures: ((Int64, [String: Float], Float) -> Void)?
   var onAvailability: ((Bool, String) -> Void)?
   var consent = false, demand = false
   var running: Bool { consent && demand }
-  func setDemand(_ active: Bool) { demand = active }
-  func refresh() { onAvailability?(consent, consent ? "SecretHeadset" : "off") }
+  func setDemand(_ active: Bool) {
+    let stopping = running && !active
+    demand = active
+    if stopping { onStopped?() }
+  }
+  func refresh(retry: Bool = false) { onAvailability?(consent, consent ? "SecretHeadset" : "off") }
 }
 
 private let suite = "mic-tests-" + UUID().uuidString
@@ -38,6 +43,8 @@ final class World {
   var phone: Microphone!, mac: Microphone!
   var overlap = false
   var sent: [String] = []
+  var voiceShape = false
+  var macValues: [String: Float] = ["audio.open": 0.75]
   var wire = ""
 
   init(macConsent: Bool = true) {
@@ -47,7 +54,8 @@ final class World {
     defaults.removePersistentDomain(forName: suite)
     phone = Microphone(
       phone: true, capture: phoneMic, defaults: defaults, time: { [unowned self] in t },
-      schedule: { [unowned self] d, f in after(d, f) })
+      schedule: { [unowned self] d, f in after(d, f) },
+      voiceShape: { [unowned self] in voiceShape })
     mac = Microphone(
       phone: false, capture: macMic, defaults: defaults, time: { [unowned self] in t + skew },
       schedule: { [unowned self] d, f in after(d, f) })
@@ -57,12 +65,15 @@ final class World {
     order += 1
     queue.append((t + d, order, f))
   }
-  func connect(_ session: UUID = UUID()) {
+  func attachPhone(_ session: UUID) {
     phone.attach(session: session) { [unowned self] p in
       sent.append(p.kind)
       wire += String(decoding: p.image ?? Data(), as: UTF8.self)
       if !lost { after(delay) { [unowned self] in mac.receive(p) } }
     }
+  }
+  func connect(_ session: UUID = UUID()) {
+    attachPhone(session)
     mac.attach(session: session) { [unowned self] p in
       wire += String(decoding: p.image ?? Data(), as: UTF8.self)
       if !lost { after(delay) { [unowned self] in phone.receive(p) } }
@@ -84,7 +95,7 @@ final class World {
       } else if tick <= end {
         t = tick
         if phoneMic.running { phoneMic.onFeatures?(t, ["audio.open": 0.25], 1) }
-        if macMic.running { macMic.onFeatures?(t + skew, ["audio.open": 0.75], 1) }
+        if macMic.running { macMic.onFeatures?(t + skew, macValues, 1) }
       } else {
         t = end
         return
@@ -356,6 +367,35 @@ do {
   check(input.values["audio.E"] == 1 && input.confidence["audio.E"] == 1, "trim once")
 }
 
+// Advancing sync cannot read past live audio or freeze it after a dropout.
+for withFace in [true, false] {
+  let w = World()
+  w.choose(.iphone)
+  w.phone.setDemand(true)
+  w.run(100_000)
+  var p = w.phone.status.preferences
+  p.trim = -200
+  w.phone.setPreferences(p)
+  let last = w.t
+  w.phoneMic.onFeatures?(last, ["audio.E": 1], 1)
+  let lag: Int64 = withFace ? 30_000 : 0
+  func input(_ elapsed: Int64) -> InputFrame {
+    var frame = frameAt(last + elapsed)
+    if withFace { frame.faceTime = frame.captureTime - lag }
+    w.phone.enrich(&frame)
+    return frame
+  }
+  let live = input(0)
+  check(live.values["audio.E"] == 1 && live.confidence["audio.E"] == 1, "advance to latest")
+  check(live.values[InferenceChannel.audioAge] == 0, "advance keeps live audio fresh")
+  let gap = input(lag + 60_000)
+  check(gap.confidence["audio.E"] == 0.5, "advance preserves decay")
+  check(gap.values[InferenceChannel.audioAge] == Float(lag + 60_000) / 1e6, "gap age")
+  let expired = input(lag + MicrophoneTiming.expiry)
+  check(expired.values["audio.E"] == nil && expired.values[InferenceChannel.audioAge] == nil,
+    "advance cannot revive expired audio")
+}
+
 // Input names are shown locally and never cross the link, from either end.
 for mode in [MicrophoneMode.iphone, .mac] {
   let w = World()
@@ -367,6 +407,129 @@ for mode in [MicrophoneMode.iphone, .mac] {
   w.run(100_000)
   check(w.phone.status.localReason == "SecretHeadset", "name kept locally")
   check(!w.wire.isEmpty && !w.wire.contains("SecretHeadset"), "no device name on the wire")
+}
+
+// Voice shape is estimated on the Mac only while the iPhone's grant asks for it.
+do {
+  let w = World()
+  w.macValues = [
+    "audio.open": 0.8, "audio.speech": 1, "audio.closure": 0, "audio.A": 0.9, "audio.I": 0.02,
+    "audio.U": 0.02, "audio.E": 0.02, "audio.O": 0.02,
+  ]
+  let key = InferenceChannel.remote(InferenceChannel.mouthOpen)
+  w.connect()
+  w.choose(.mac)
+  w.phone.setDemand(true)
+  w.run(1_000_000)
+  check(w.frame().values[key] == nil && !w.wire.contains(key), "nothing unsolicited")
+  w.voiceShape = true
+  w.run(1_500_000)
+  check((w.frame().values[key] ?? 0) > 0.7, "estimate from the Mac")
+  let draft = Inference(defaults: nil, constrained: { false })
+  let live = Inference(defaults: nil, constrained: { false })
+  draft.options.voiceShape.enabled = true
+  var stream = w.frame()
+  var preview = stream
+  draft.process(&preview)
+  Microphone.inferLive(&stream, using: live)
+  check((preview.values[InferenceChannel.mouthOpen] ?? 0) > 0.7, "draft uses Mac estimate")
+  check(stream.values[InferenceChannel.mouthOpen] == nil && stream.values[key] == nil
+    && stream.confidence[key] == nil, "draft-only estimate stays off stream")
+  live.options.voiceShape.enabled = true
+  stream = w.frame()
+  Microphone.inferLive(&stream, using: live)
+  check((stream.values[InferenceChannel.mouthOpen] ?? 0) > 0.7, "live opt-in still works")
+  w.voiceShape = false
+  w.run(1_500_000)
+  w.wire = ""
+  w.run(500_000)
+  check(w.frame().values[key] == nil && !w.wire.contains(key), "stops after opt-out")
+  w.lost = true
+  w.run(30_000)
+  let age = w.frame(age: 0).values[InferenceChannel.audioAge] ?? -1
+  w.run(50_000)
+  let later = w.frame(age: 0).values[InferenceChannel.audioAge] ?? -1
+  check(age >= 0 && later > age + 0.04, "stale audio reports its age")
+}
+
+// A failed route candidate: the Mac stays on A, the iPhone may have committed B before
+// returning to A. The Mac ignores whatever arrives over B.
+for trial in [false, true] {
+  for switched in [false, true] {
+    let w = World()
+    let a = UUID()
+    w.connect(a)
+    w.choose(.mac)
+    if trial { w.mac.setTrial(true) } else { w.phone.setDemand(true) }
+    w.run(1_000_000)
+    check(w.macMic.running, "loan before the candidate")
+    let epoch = w.frame().audioEpoch
+    if switched {
+      w.attachPhone(UUID())
+      w.run(500_000)
+      w.attachPhone(a)
+      w.run(100_000)
+      check(!w.phone.status.remoteAvailable, "forgotten until announced")
+    }
+    w.mac.reannounce()
+    w.run(1_000_000)
+    check(w.phone.status.remoteAvailable && w.macMic.running, "available without user action")
+    check(w.frame().values["audio.open"] == 0.75, "features again")
+    check((w.frame().audioEpoch > epoch) == switched, "new loan only after a switch")
+    w.sent.removeAll()
+    w.run(5_000_000)
+    check(!w.sent.contains("audioState") && !w.sent.contains("audioPing"), "no loop")
+    check(w.macMic.running && !w.overlap, "stays on")
+    if trial {
+      w.mac.setTrial(false)
+      w.run(100_000)
+      check(!w.macMic.demand, "restored trial still ends")
+    }
+  }
+}
+// Idle on A: the return is announced but nothing starts recording.
+do {
+  let w = World()
+  let a = UUID()
+  w.connect(a)
+  w.choose(.mac)
+  w.attachPhone(UUID())
+  w.attachPhone(a)
+  w.mac.reannounce()
+  w.run(1_000_000)
+  check(w.phone.status.remoteAvailable && !w.macMic.demand, "idle stays off")
+  w.phone.setDemand(true)
+  w.run(1_000_000)
+  check(w.macMic.running, "available for later demand")
+}
+
+// A hardware restart does not necessarily change availability or the device name.
+for mode in [MicrophoneMode.iphone, .mac] {
+  let w = World()
+  w.connect()
+  w.choose(mode)
+  w.phone.setDemand(true)
+  w.run(100_000)
+  let mic = mode == .mac ? w.macMic : w.phoneMic
+  let before = w.frame()
+  check(before.values["audio.open"] != nil, "initial route has samples")
+  mic.onFeatures?(w.t, [:], 0)
+  check(w.frame().audioEpoch == before.audioEpoch, "empty analysis is not a stop")
+  w.macValues = ["audio.E": 1]
+  mic.onStopped?()
+  if mode == .mac { w.run(w.delay + 1) }
+  let gap = w.frame()
+  check(gap.audioEpoch > before.audioEpoch && gap.values["audio.open"] == nil,
+    "restart invalidates the previous device")
+  w.run(100_000)
+  check(mic.running && !w.overlap, "new route resumes exclusively")
+  if mode == .mac {
+    check(w.frame().values["audio.E"] == 1 && w.frame().values["audio.open"] == nil,
+      "fresh lease carries only new samples")
+  }
+  w.phone.setDemand(false)
+  w.run(1_000_000)
+  check(!mic.running && w.frame().audioSource == nil, "stop does not request another lease")
 }
 
 UserDefaults().removePersistentDomain(forName: suite)

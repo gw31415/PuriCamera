@@ -26,6 +26,8 @@ struct MicrophoneGrant: Codable {
   /// grant delayed in transit cannot outlive what the iPhone waits for.
   var anchor: Int64
   var t1: Int64
+  /// Schema version of the voice shape the iPhone's user opted into. Absent: send none.
+  var voiceShape: Int? = nil
 }
 /// iPhone → Mac: clock probe (`audioPing`), revocation (`audioRevoke`).
 struct MicrophoneRequest: Codable {
@@ -61,12 +63,15 @@ struct MicrophoneSample: Codable, Equatable {
   var values: [String: Float]
   var confidence: Float
 
+  static let shapeKeys = VoiceShape.outputs.map(InferenceChannel.remote)
+
   var valid: Bool {
     time >= 0 && time < MicrophoneTiming.maxTime && confidence >= 0 && confidence <= 1
-      && !values.isEmpty && values.count <= AudioChannel.all.count
+      && !values.isEmpty && values.count <= AudioChannel.all.count + Self.shapeKeys.count
       && values.allSatisfy { key, value in
-        AudioChannel.all.contains(key) && value >= 0
-          && value <= (key == AudioChannel.pitch ? 2000 : 1)
+        let width = key == InferenceChannel.remote(InferenceChannel.lipWidth)
+        return (AudioChannel.all.contains(key) || Self.shapeKeys.contains(key))
+          && value >= (width ? -1 : 0) && value <= (key == AudioChannel.pitch ? 2000 : 1)
       }
   }
 }
@@ -112,6 +117,17 @@ struct MicrophoneTimeline {
     if samples.count > 64 { samples.removeFirst(samples.count - 64) }
   }
   mutating func reset() { samples.removeAll() }
+
+  /// When the audio behind `value(at:)` was heard: `time` when interpolated, otherwise the
+  /// time of the closest sample.
+  func origin(at time: Int64) -> Int64? {
+    if let a = samples.last(where: { $0.time <= time }),
+      let b = samples.first(where: { $0.time >= time }), b.time - a.time <= MicrophoneTiming.expiry
+    {
+      return time
+    }
+    return samples.min { abs($0.time - time) < abs($1.time - time) }?.time
+  }
 
   /// Interpolates between the neighbours of `time`; otherwise decays the closest one to 0
   /// confidence at the expiry.

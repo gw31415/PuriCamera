@@ -18,7 +18,7 @@ ln -sfn "$app/Resources/default.metallib" "$out/default.metallib"
 ln -sfn "$PWD/ArchChan" "$out/ArchChan"
 
 if [[ $# == 0 ]]; then
-  set -- Expression Model Audio Microphone Input
+  set -- Input Model Expression Audio Microphone Adaptation Inference Fusion Rig Transport
 fi
 for suite in "$@"; do
   [[ "$suite" =~ ^[A-Za-z]+$ && -f "Tools/${suite}Check/main.swift" ]] || {

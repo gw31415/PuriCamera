@@ -4,7 +4,7 @@ import CoreMedia
 import Foundation
 import os
 
-// Synthetic-data checks for the v0.3 audio path. No microphone, file or network is used.
+// Synthetic-data checks for the v0.3 audio path. Only temporary files, no microphone or network.
 var failures = 0, checks = 0
 func check(_ ok: Bool, _ name: String) {
   checks += 1
@@ -365,7 +365,8 @@ do {
   check(session.complete, "session completes after 18 takes")
   if case .success(let p) = session.finish() { check(p.classes.count == 6, "session builds a profile") } else { check(false, "session build") }
 
-  let store = VoiceProfileStore(defaults: nil)
+  var data: Data?
+  let store = VoiceProfileStore(storage: .init(load: { data }, save: { data = $0; return true }))
   check(store.profile(for: "mic") == nil, "empty store")
   store.save(profile, for: "mic")
   check(store.profile(for: "mic") == profile && store.profile(for: "other") == nil, "store is per mic")
@@ -380,6 +381,87 @@ do {
   check(store.profile(for: "mic3") == nil && store.profile(for: "mic4") != nil, "remove is per mic")
   store.reset()
   check(store.profile(for: "mic11") == nil, "reset deletes statistics")
+}
+
+// MARK: Pending candidate and previous generation
+
+do {
+  let older = VoiceProfile(classes: Array(profile.classes.reversed()))
+  var data: Data?
+  var writable = true
+  let store = VoiceProfileStore(storage: .init(load: { data }, save: {
+    guard writable else { return false }
+    data = $0
+    return true
+  }))
+  store.save(older, for: "mic")
+  store.save(older, for: "mic")
+  store.restore(for: "mic")
+  store.save(profile, for: "other")
+
+  let pending = VoiceCandidate(input: "mic", profile: profile, before: store.profile(for: "mic"))
+  let frame = measure(Synth.vowel("A", seconds: 0.1, db: -22)).last!
+  let compared = pending.compare(frame.coefficients)
+  check(compared.after == profile.classify(frame.coefficients).probabilities
+    && compared.before == older.classify(frame.coefficients).probabilities, "comparison uses both profiles")
+  check(VoiceCandidate(input: "new", profile: profile, before: nil).compare(frame.coefficients).before == nil,
+    "no before values for an unlearned mic")
+  check(store.profile(for: "mic") == older && !store.canRestore(for: "mic"), "candidate alone saves nothing")
+  check(!pending.accept(UUID(), input: "mic", into: store), "stale decision is refused")
+  check(!pending.accept(pending.id, input: "other", into: store), "another mic is refused")
+  check(store.profile(for: "mic") == older && store.profile(for: "other") == profile, "refusals change nothing")
+  check(pending.accept(pending.id, input: "mic", into: store) && store.profile(for: "mic") == profile, "accept saves")
+  check(store.canRestore(for: "mic") && store.canRestore(for: "other"), "both mics have undo")
+  writable = false
+  let snapshot = data
+  check(!store.save(older, for: "mic") && !store.restore(for: "mic")
+    && !store.remove(for: "mic") && !store.reset() && data == snapshot, "write failures preserve both generations")
+  writable = true
+  check(store.restore(for: "mic") && store.profile(for: "mic") == older, "restore previous")
+  check(!store.restore(for: "mic") && store.profile(for: "other") == profile, "one generation only")
+
+  store.save(profile, for: "new")
+  check(store.restore(for: "new") && store.profile(for: "new") == nil, "restore to initially empty")
+  store.save(profile, for: "mic")
+  store.save(older, for: "mic")
+  check(store.restore(for: "mic") && store.profile(for: "mic") == profile, "keeps the latest previous generation")
+  store.save(older, for: "mic")
+  store.remove(for: "mic")
+  check(store.profile(for: "mic") == nil && !store.canRestore(for: "mic") && !store.restore(for: "mic"),
+    "delete removes both generations")
+  store.save(profile, for: "mic")
+  store.reset()
+  check(!store.canRestore(for: "mic") && store.profile(for: "other") == nil, "reset removes both generations")
+
+  data = Data("{".utf8)
+  check(!store.save(profile, for: "mic") && !store.canRestore(for: "mic")
+    && !store.remove(for: "mic") && data == Data("{".utf8), "damaged data is not overwritten")
+  check(store.reset() && store.save(profile, for: "mic"), "explicit full reset recovers damaged storage")
+}
+
+do {
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let url = dir.appendingPathComponent("voice.json")
+  func reload() -> VoiceProfileStore { VoiceProfileStore(storage: .file(url)) }
+  let mic = "../private-device-id"
+  let older = VoiceProfile(classes: Array(profile.classes.reversed()))
+  check(reload().save(older, for: mic) && reload().save(profile, for: mic)
+    && reload().save(profile, for: "other"), "save across reloads")
+  let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey])
+  let contents = try String(contentsOf: url, encoding: .utf8)
+  check(values.isExcludedFromBackup == true && !contents.contains("private-device-id"), "local statistics only")
+  check(reload().profile(for: mic) == profile && reload().restore(for: mic)
+    && reload().profile(for: mic) == older && !reload().canRestore(for: mic), "durable undo")
+  check(reload().save(profile, for: mic) && reload().remove(for: mic)
+    && reload().profile(for: mic) == nil && !reload().canRestore(for: mic)
+    && reload().profile(for: "other") == profile && reload().canRestore(for: "other"), "durable per-input deletion")
+  check(reload().reset() && reload().profile(for: "other") == nil
+    && !reload().canRestore(for: "other"), "durable full deletion")
+  check(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["voice.json"], "no recovery file")
+  check(!VoiceProfileStore(storage: .file(dir)).save(profile, for: mic), "read error is not absence")
+} catch {
+  check(false, "temporary voice store: \(error)")
 }
 
 // MARK: Ring buffer
@@ -436,6 +518,20 @@ do {
     ("undetermined", wanted(permission: .undetermined)), ("denied", wanted(permission: .denied)),
     ("held", wanted(held: true)), ("no input", wanted(input: false)),
   ] { check(!w, "\(name) forbids recording") }
+  var meter = AudioCaptureState()
+  meter.active = true
+  meter.updateMeter([AudioChannel.level: 0.75, AudioChannel.speech: 0.5], at: 1)
+  meter.expireMeter(at: 1.1)
+  check(meter.level == 0.75 && meter.speech == 0.5, "live meters without learning")
+  meter.updateMeter([AudioChannel.level: 0.25], at: 1.2)
+  check(meter.level == 0.25 && meter.speech == 0, "refresh meters without retaining missing speech")
+  meter.expireMeter(at: 1.5)
+  check(meter.level == 0 && meter.speech == 0, "clear stalled meters")
+  meter.updateMeter([AudioChannel.level: 1, AudioChannel.speech: 1], at: 2)
+  meter.active = false
+  meter.expireMeter(at: 2)
+  check(meter.level == 0 && meter.speech == 0, "clear both meters immediately on stop")
+
   var learner = AudioCaptureState()
   learner.consent = true
   learner.permission = .granted
@@ -513,6 +609,15 @@ do {
     var leak: Float = 1
     if pull(ring, into: &out, now: 500.1) != nil { leak = out.map(abs).max()! }
     check(leak == 0, "restart carries no earlier audio (\(leak))")
+    sink.disable()
+    let old = sink.enable()
+    sink.disable()
+    let fresh = sink.enable()
+    let before = ring.withLock { $0.written }
+    sink.receive(buffer, start: 600, token: old)
+    check(ring.withLock { $0.written } == before, "a late callback from an old capture is refused")
+    sink.receive(buffer, start: 600, token: fresh)
+    check(ring.withLock { $0.written } > before, "the current capture is accepted")
     sink.disable()
   }
   do {

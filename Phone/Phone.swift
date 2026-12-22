@@ -78,16 +78,23 @@ final class Tracker: NSObject, ARSessionDelegate {
   /// Input history identity. It outlives route changes; each camera session is a new epoch.
   private let source = UUID()
   private var epoch: UInt64 = 0, inputSequence: UInt64 = 0
-  private var faceTime: Int64?, captureLag: Double?
-  private var neutralPosition: SIMD3<Float>?, positionSum = SIMD3<Float>()
-  private func inputFrame(fresh: Bool) -> InputFrame {
+  private var faceTime: Int64?
+  private var captureClock = CaptureClock()
+  @discardableResult private func inputFrame(fresh: Bool) -> InputFrame {
     inputSequence += 1
     let values = fresh ? face : [:]
     var input = InputFrame(
       sessionID: source, epoch: epoch, sequence: inputSequence, captureTime: microseconds(now()),
       duration: 33_333, faceTime: fresh ? faceTime : nil, values: values,
       confidence: values.mapValues { _ in 1 })
-    Microphone.shared.enrich(&input)
+    var local: InputFrame?
+    if streaming {
+      Adaptation.shared.process(&input)
+      Microphone.shared.enrich(&input)
+      local = Studio.shared.localInput(input, face: values)
+      Microphone.inferLive(&input, using: Inference.shared)
+    }
+    Studio.shared.sample(input, localOverride: local)
     return input
   }
   private static let blendShapes: [(String, ARFaceAnchor.BlendShapeLocation)] = [
@@ -119,7 +126,6 @@ final class Tracker: NSObject, ARSessionDelegate {
     ("tongueOut", .tongueOut),
   ]
   var seq: UInt64 = 0, encoding = false
-  var neutral: simd_quatf?, samples: Float = 0
   var pose: PoseEngine?
   func switchModel(_ pipeline: PoseEngine) {
     pose = pipeline
@@ -131,7 +137,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   func resumeLocal() {
     foreground = true
     Studio.shared.demand = { [weak self] _ in self?.syncCamera() }
-    Microphone.shared.refresh()
+    Microphone.shared.refresh(retry: false)
     syncCamera()
   }
   func start(_ code: String) {
@@ -221,8 +227,9 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
   }
   func retryCamera() {
-    if tracking.reset() == .stop { endSession() }
-    Microphone.shared.refresh()
+    guard let action = tracking.retry() else { return }
+    if action == .stop { endSession() }
+    Microphone.shared.refresh(retry: false)
     syncCamera()
   }
   private func startTicking() {
@@ -234,6 +241,8 @@ final class Tracker: NSObject, ARSessionDelegate {
     beginMotion()
   }
   private func stopTicking() {
+    Adaptation.shared.reset()
+    Studio.shared.resetCameraInference()
     tick?.cancel()
     tick = nil
     generation += 1
@@ -246,7 +255,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     let session = ARSession()
     ar = session
     epoch += 1
-    captureLag = nil
+    captureClock = CaptureClock()
     session.delegateQueue = work
     session.delegate = self
     let config = ARFaceTrackingConfiguration()
@@ -260,7 +269,9 @@ final class Tracker: NSObject, ARSessionDelegate {
     ar = nil
     face = [:]
     faceTime = nil
-    Studio.shared.sample(inputFrame(fresh: false))
+    Adaptation.shared.reset()
+    Studio.shared.resetCameraInference()
+    inputFrame(fresh: false)
   }
   private func watchFrames() {
     guard let token = tracking.watchdog else { return }
@@ -369,12 +380,10 @@ final class Tracker: NSObject, ARSessionDelegate {
     if background { Studio.shared.demand = nil }
     calibrationID = nil
     calibrationState(nil)
-    calibrate()
+    tracking.center = FaceCenter()
     status(reason)
   }
   private var calibrationID: UUID?
-  private var candidate: simd_quatf?
-  private var count = 0
   var calibrationState: (String?) -> Void = { _ in }
   func reportCalibration(_ text: String?) {
     calibrationState(text)
@@ -385,8 +394,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     let id = UUID()
     calibrationID = id
     if tracking.failure != nil { _ = tracking.reset() }
-    candidate = nil
-    count = 0
+    tracking.center.beginManual()
     reportCalibration("正面を確認中")
     syncCamera()
     work.asyncAfter(deadline: .now() + 6) { [weak self] in
@@ -399,11 +407,6 @@ final class Tracker: NSObject, ARSessionDelegate {
       }
       self.syncCamera()
     }
-  }
-  func calibrate() {
-    samples = 0
-    neutral = nil
-    neutralPosition = nil
   }
   func session(_ session: ARSession, didFailWithError error: Error) {
     guard session === ar else { return }
@@ -418,22 +421,18 @@ final class Tracker: NSObject, ARSessionDelegate {
   func sessionWasInterrupted(_ session: ARSession) {
     guard session === ar else { return }
     tracking.interrupt()
+    Adaptation.shared.reset()
+    Studio.shared.resetCameraInference()
     face = [:]
     faceTime = nil
-    Microphone.shared.refresh()
+    Microphone.shared.refresh(retry: false)
     status(lastStatus)
   }
   func sessionInterruptionEnded(_ session: ARSession) {
     guard session === ar else { return }
     tracking.interruptionEnded()
-    Microphone.shared.refresh()
+    Microphone.shared.refresh(retry: false)
     watchFrames()
-    if calibrationID == nil {
-      if samples < 30 { calibrate() }
-    } else {
-      count = 0
-      candidate = nil
-    }
     status(lastStatus)
   }
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -441,17 +440,24 @@ final class Tracker: NSObject, ARSessionDelegate {
     let interrupted = tracking.interrupted
     guard tracking.frame(capture: frame.timestamp) else { return }
     // ARKit can omit the end of an interruption; the first new frame stands in for it.
-    if interrupted { Microphone.shared.refresh() }
+    if interrupted { Microphone.shared.refresh(retry: false) }
+    let time = now()
+    let capture = captureClock.align(frame.timestamp, now: time)
     guard let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked
-    else { return }
+    else {
+      tracking.faceMissing()
+      face = [:]
+      faceTime = nil
+      return
+    }
     let cam = frame.camera
     let portrait = cam.viewMatrix(for: .portrait)
     let quarter = simd_quatf(cam.viewMatrix(for: .landscapeRight) * portrait.inverse)
     let poseInPortrait = simd_quatf(portrait * a.transform)
-    rotation.alignIfFlat(poseInPortrait, quarterTurn: quarter, time: frame.timestamp)
-    let roll = rotation.angle(at: frame.timestamp)
-    if roll == nil && motion.isDeviceMotionActive && (samples == 0 || calibrationID != nil)
-      && frame.timestamp - motionStart < 0.5
+    rotation.alignIfFlat(poseInPortrait, quarterTurn: quarter, time: capture)
+    let roll = rotation.angle(at: capture)
+    if roll == nil && motion.isDeviceMotionActive && (tracking.center.empty || calibrationID != nil)
+      && CaptureClock.awaitsMotion(since: motionStart, now: time)
     {
       return
     }
@@ -461,26 +467,13 @@ final class Tracker: NSObject, ARSessionDelegate {
     let position = RotationFilter.corrected(
       simd_quatf(angle: 0, axis: SIMD3<Float>(0, 0, 1)), quarterTurn: quarter, roll: roll ?? 0
     ).act(SIMD3<Float>(column.x, column.y, column.z))
-    if calibrationID != nil {
-      count += 1
-      candidate = simd_slerp(candidate ?? orientation, orientation, 1 / Float(count))
-      positionSum = count == 1 ? position : positionSum + position
-      if count == 30 {
-        neutral = candidate
-        neutralPosition = positionSum / 30
-        samples = 30
-        calibrationID = nil
-        reportCalibration(nil)
-        syncCamera()
-        guard streaming else { return }
-      }
-    } else if samples < 30 {
-      samples += 1
-      neutral = simd_slerp(neutral ?? orientation, orientation, 1 / samples)
-      let previous = neutralPosition ?? position
-      neutralPosition = previous + (position - previous) / samples
+    if tracking.center.sample(orientation, position, manual: calibrationID != nil) {
+      calibrationID = nil
+      reportCalibration(nil)
+      syncCamera()
+      guard streaming else { return }
     }
-    let m = simd_float3x3(orientation * (neutral ?? orientation).inverse)
+    let m = simd_float3x3(orientation * (tracking.center.orientation ?? orientation).inverse)
     let v =
       SIMD3<Float>(
         atan2(m.columns.2.x, m.columns.2.z), asin(max(-1, min(1, -m.columns.2.y))),
@@ -501,16 +494,11 @@ final class Tracker: NSObject, ARSessionDelegate {
       if let value = a.blendShapes[location] { face["arkit." + name] = value.floatValue }
     }
     // Metres from the calibrated position; +x is the person's own left.
-    let offset = position - (neutralPosition ?? position)
+    let offset = position - (tracking.center.position ?? position)
     face["head.x"] = offset.x
     face["head.y"] = offset.y
     face["head.z"] = offset.z
-    // ARKit's capture clock is normally uptime. Shift it only when it evidently is not.
-    let lag = now() - frame.timestamp
-    let smallest = min(captureLag ?? lag, lag)
-    captureLag = smallest
-    faceTime = microseconds(
-      min(now(), frame.timestamp + ((0..<1).contains(smallest) ? 0 : smallest)))
+    faceTime = microseconds(capture)
     tracking.face(received: now())
   }
   /// Frames before the commit announce capabilities; committed ones carry audio state.
@@ -544,14 +532,14 @@ final class Tracker: NSObject, ARSessionDelegate {
       return
     }
     let time = now()
+    tracking.tick(at: time)
     let fresh = tracking.fresh(at: time)
     if (tracking.label(at: time), fresh) != shown { status(lastStatus) }
     let input = inputFrame(fresh: fresh)
-    Studio.shared.sample(input)
     guard let avatar, let pose, requests.keys.contains(where: { !paused.contains($0) }) else {
       return
     }
-    let values = pose.values(input, Studio.shared.current)
+    let values = pose.values(input, Studio.shared.projected(Studio.shared.current))
     seq += 1
     let n = seq
     var video = [UUID: UUID]()
@@ -707,12 +695,12 @@ final class PhoneState: ObservableObject {
   }
 }
 struct Dashboard: View {
+  @Environment(\.dynamicTypeSize) private var typeSize
   @ObservedObject var state: PhoneState
   @ObservedObject var studio = Studio.shared
   @State private var previewIdentity = UUID()
   @State private var expanded = false
   @State private var page: Page?
-  @Environment(\.openURL) private var openURL
   var pairing: some View {
     PairControls(flow: state.flow, saved: state.code, forget: state.forget)
   }
@@ -752,7 +740,9 @@ struct Dashboard: View {
       } else {
         InlineModel(covered: page != nil).id(previewIdentity).frame(maxHeight: expanded ? 300 : 428)
       }
-      if let issue = state.camera, !state.registering { cameraNotice(issue) }
+      if let issue = state.camera, !state.registering {
+        CameraNotice(issue: issue, tracker: state.tracker).layoutPriority(1)
+      }
       Spacer(minLength: 0)
       HStack {
         Label("顔追跡中", systemImage: "faceid")
@@ -763,24 +753,10 @@ struct Dashboard: View {
     }.padding(.horizontal, 20).padding(.vertical, 10).frame(
       maxWidth: .infinity, maxHeight: .infinity)
   }
-  private func cameraNotice(_ issue: TrackingIssue) -> some View {
-    VStack(spacing: 8) {
-      Text(issue.reason).font(.footnote).multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-      if issue == .denied {
-        Button("設定を開く", systemImage: "gear") {
-          if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-        }.buttonStyle(.bordered)
-      } else if issue.canRetry {
-        Button("再試行", systemImage: "arrow.clockwise") {
-          let t = state.tracker
-          work.async { t.retryCamera() }
-        }.buttonStyle(.bordered)
-      }
-    }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-  }
   var controls: some View {
-    VStack(spacing: 14) {
+    let row = typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout())
+    return VStack(spacing: 14) {
       if state.mode != nil {
         DisclosureGroup(isExpanded: $expanded) {
           VStack(spacing: 14) {
@@ -792,14 +768,14 @@ struct Dashboard: View {
             ).disabled(state.mode == nil)
           }.padding(.top, 12)
         } label: {
-          HStack {
+          row {
             Label("配信設定", systemImage: "slider.horizontal.3").font(.subheadline.bold())
-            Spacer()
+            if !typeSize.isAccessibilitySize { Spacer() }
             if let m = state.mode { Text(m.label).font(.caption).foregroundStyle(.secondary) }
           }
         }
       }
-      HStack {
+      row {
         Button {
           let t = state.tracker
           work.async { t.requestCalibration() }
@@ -835,6 +811,8 @@ struct Dashboard: View {
         if !state.registering {
           if wide {
             ScrollView { controls.padding(.vertical) }.frame(width: min(376, g.size.width * 0.49))
+          } else if typeSize.isAccessibilitySize {
+            ScrollView { controls.padding(.bottom, 8) }.frame(height: g.size.height * 0.42)
           } else {
             controls.padding(.bottom, 8)
           }
@@ -854,7 +832,7 @@ struct Dashboard: View {
               Section("Live2D") {
                 ForEach([Page.face, .expression, .audio, .parameters, .models]) { q in
                   NavigationLink {
-                    PhoneSettingsPage(page: q).navigationTitle(q.rawValue)
+                    PhoneSettingsPage(page: q, state: state).navigationTitle(q.rawValue)
                   } label: {
                     Label(q.rawValue, systemImage: q.icon)
                   }
@@ -863,18 +841,66 @@ struct Dashboard: View {
               Section("Macとのペアリング") { pairing }
             }
           } else {
-            PhoneSettingsPage(page: p)
+            PhoneSettingsPage(page: p, state: state)
           }
         }.navigationTitle(p.rawValue).navigationBarTitleDisplayMode(.inline).toolbar {
           ToolbarItem(placement: .confirmationAction) { Button("閉じる") { page = nil } }
         }
-      }.modifier(StudioAlert())
+      }.modifier(StudioAlert()).environmentObject(state)
     }.onChange(of: state.registering) { _, v in if v { page = nil } }
+  }
+}
+
+/// The camera failure and its remedy, for a Form on a page that watches the preview.
+struct CameraSection: View {
+  @EnvironmentObject private var state: PhoneState
+  var body: some View {
+    if let issue = state.camera {
+      Section("カメラ") {
+        CameraNotice(issue: issue, tracker: state.tracker, inForm: true)
+      }
+    }
+  }
+}
+
+/// Scrolls only when landscape or large text leaves too little height, keeping retry reachable.
+/// A Form already scrolls and draws its own background.
+private struct CameraNotice: View {
+  let issue: TrackingIssue
+  let tracker: Tracker
+  var inForm = false
+  @Environment(\.openURL) private var openURL
+  var body: some View {
+    if inForm {
+      content.frame(maxWidth: .infinity)
+    } else {
+      ViewThatFits(in: .vertical) {
+        content
+        ScrollView { content }.frame(minHeight: 88)
+      }.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+  }
+  private var content: some View {
+    VStack(spacing: 8) {
+      Text(issue.reason).font(.footnote).multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+      if issue == .denied {
+        Button("設定を開く", systemImage: "gear") {
+          if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+        }.buttonStyle(.bordered)
+      } else if issue.canRetry {
+        Button("再試行", systemImage: "arrow.clockwise") {
+          let t = tracker
+          work.async { t.retryCamera() }
+        }.buttonStyle(.bordered)
+      }
+    }.padding(12)
   }
 }
 
 private struct PhoneSettingsPage: View {
   let page: Page
+  @ObservedObject var state: PhoneState
   @Environment(\.scenePhase) private var phase
   @ObservedObject private var studio = Studio.shared
   @State private var token = UUID()
@@ -892,9 +918,15 @@ private struct PhoneSettingsPage: View {
           let layout =
             wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
           layout {
-            Monitor().frame(
+            VStack(spacing: 8) {
+              Monitor()
+              if let issue = state.camera {
+                CameraNotice(issue: issue, tracker: state.tracker).layoutPriority(1)
+              }
+            }.frame(
               maxWidth: wide ? g.size.width * 0.44 : .infinity,
-              maxHeight: wide ? .infinity : min(g.size.height * 0.32, 230)
+              maxHeight: wide
+                ? .infinity : min(g.size.height * (state.camera == nil ? 0.32 : 0.5), 360)
             ).padding(12)
             CommonPage(page: page)
           }

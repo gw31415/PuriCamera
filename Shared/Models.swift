@@ -156,15 +156,17 @@ struct ModelFile: Identifiable {
     name =
       url == Self.standard
       ? "Arch-chan"
-      : ((try? String(contentsOf: folder.appendingPathComponent(".title"), encoding: .utf8))
-        ?? title)
+      : (Self.storedTitle(folder.appendingPathComponent(".title")) ?? title)
 
     // Attached files. A file that fails validation is skipped and reported; the model still loads.
     var parts = [(String, Data)]()
     var issues = [String]()
     var display: URL?
-    if let name = refs.DisplayInfo, case .success(let found) = attached(name),
-      let bytes = try? Data(contentsOf: found.0)
+    // Only the declared formats are attached, so a reference cannot smuggle other files of the
+    // source folder into the library or a transfer.
+    if let name = refs.DisplayInfo, name.lowercased().hasSuffix(".cdi3.json"),
+      case .success(let found) = attached(name),
+      let bytes = try? Data(contentsOf: found.0), Self.isDisplay(bytes)
     {
       display = found.0
       parts.append(("display/\(name)", bytes))
@@ -188,6 +190,13 @@ struct ModelFile: Identifiable {
         }
         guard let bytes = try? Data(contentsOf: found.0) else {
           issues.append("\(name): ファイルを確認できません")
+          return
+        }
+        let suffix = kind == .expression ? ".exp3.json" : ".motion3.json"
+        guard name.lowercased().hasSuffix(suffix),
+          Self.isAction(kind, bytes)
+        else {
+          issues.append("\(name): 形式を確認できません")
           return
         }
         total += bytes.count
@@ -256,6 +265,94 @@ struct ModelFile: Identifiable {
     labels = map
   }
 
+  /// A title travels between devices, so only a short plain name is read: never a link, and
+  /// nothing that could be a path.
+  private static func storedTitle(_ url: URL) -> String? {
+    guard
+      let r = try? url.resourceValues(forKeys: [
+        .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+      ]), r.isRegularFile == true, r.isSymbolicLink != true, (r.fileSize ?? .max) <= 256,
+      let title = try? String(contentsOf: url, encoding: .utf8), !title.isEmpty,
+      !title.hasPrefix("~"),
+      title.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\").union(.controlCharacters))
+        == nil
+    else { return nil }
+    return title
+  }
+  private static func isDisplay(_ data: Data) -> Bool {
+    guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return false
+    }
+    return ["Parameters", "ParameterGroups", "Parts", "CombinedParameters"].contains {
+      o[$0] is [Any]
+    }
+  }
+  private static func isAction(_ kind: Extra.Kind, _ data: Data) -> Bool {
+    guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      return false
+    }
+    switch kind {
+    case .expression: return o["Parameters"] is [Any]
+    case .motion: return o["Meta"] is [String: Any] && o["Curves"] is [Any]
+    }
+  }
+
+  /// Copies the model3.json, the title and exactly the files validation accepted into the
+  /// directory `dest`. Audio, scripts or other unreferenced content is never carried along.
+  private func copyReferences(to dest: URL) throws {
+    let fm = FileManager.default
+    let refs = try JSONDecoder().decode(Document.self, from: Data(contentsOf: meta)).FileReferences
+    var resolved = Dictionary(extras.map { ($0.name, $0.url) }, uniquingKeysWith: { a, _ in a })
+    var names = [refs.Moc] + refs.Textures + [refs.Physics].compactMap { $0 } + extras.map(\.name)
+    if let file = refs.DisplayInfo, let display {
+      resolved[file] = display
+      names.append(file)
+    }
+    try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+    for file in Set(names) {
+      guard !file.hasPrefix("/"), !file.split(separator: "/").contains("..") else {
+        throw Failure("ファイルの参照先が不正です")
+      }
+      // `init` validated the resolved location; copying it never carries a link along.
+      let src =
+        resolved[file]
+        ?? meta.deletingLastPathComponent().appendingPathComponent(file).resolvingSymlinksInPath()
+      let target = dest.appendingPathComponent(file)
+      guard !fm.fileExists(atPath: target.path) else { continue }
+      try fm.createDirectory(
+        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try fm.copyItem(at: src, to: target)
+    }
+    try fm.copyItem(
+      at: meta.resolvingSymlinksInPath(), to: dest.appendingPathComponent("model.model3.json"))
+    try Data(name.utf8).write(to: dest.appendingPathComponent(".title"))
+  }
+
+  /// Writes the archive sent to another device. The library may have changed since `self` was
+  /// loaded, so only the references of an identical copy are staged, verified again and zipped.
+  /// Throws without touching the library.
+  func archive(to url: URL) throws {
+    let fm = FileManager.default
+    let current = try ModelFile(meta)
+    guard !current.bundled, current.id == id, current.manifest == manifest else {
+      throw Failure("モデルのファイルが変更されています")
+    }
+    let stage = fm.temporaryDirectory.appendingPathComponent("send-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: stage) }
+    try current.copyReferences(to: stage)
+    let staged = try ModelFile(stage.appendingPathComponent("model.model3.json"))
+    guard staged.id == id, staged.manifest == manifest else {
+      throw Failure("付属ファイルを確認できません")
+    }
+    var total = 0
+    for path in try fm.subpathsOfDirectory(atPath: stage.path) {
+      let r = try stage.appendingPathComponent(path).resourceValues(forKeys: [.fileSizeKey])
+      total += r.fileSize ?? 0
+    }
+    guard total <= 256_000_000 else { throw Failure("モデルのサイズが大きすぎます") }
+    try fm.zipItem(at: stage, to: url, shouldKeepParent: false)
+  }
+
   /// Stable digest over the attached files that are actually bundled with a model.
   static func manifest(_ parts: [(String, Data)]) -> String {
     var digest = SHA256()
@@ -292,12 +389,22 @@ struct ModelFile: Identifiable {
   }
 
   static func scan() -> [ModelFile] {
+    removeAbandoned()
     let fm = FileManager.default
+    // Newest first: a replacement interrupted before adoption can leave two copies of one model,
+    // and the later import must win on every launch.
+    func date(_ url: URL) -> Date {
+      (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        ?? .distantPast
+    }
+    let dirs =
+      (try? fm.contentsOfDirectory(
+        at: library, includingPropertiesForKeys: [.contentModificationDateKey],
+        options: .skipsHiddenFiles)) ?? []
     var list = [standard]
-    for dir
-      in (try? fm.contentsOfDirectory(
-        at: library, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-    { list.append(dir.appendingPathComponent("model.model3.json")) }
+    for dir in dirs.sorted(by: { date($0) > date($1) }) {
+      list.append(dir.appendingPathComponent("model.model3.json"))
+    }
     var result = [ModelFile]()
     for url in list {
       if let f = try? ModelFile(url), !result.contains(where: { $0.id == f.id }) {
@@ -306,8 +413,8 @@ struct ModelFile: Identifiable {
     }
     return result
   }
-  /// Removes stage and rollback directories that an interrupted process left behind for over a day.
-  /// Younger ones may belong to an import that is still running.
+  /// Removes unconfirmed candidates of earlier processes, and stage and rollback directories left
+  /// behind for over a day. Younger ones may belong to an import that is still running.
   static func removeAbandoned() {
     for dir
       in (try? FileManager.default.contentsOfDirectory(
@@ -317,7 +424,7 @@ struct ModelFile: Identifiable {
       guard dir.lastPathComponent.hasPrefix("."),
         let r = try? dir.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
         r.isDirectory == true, let date = r.contentModificationDate,
-        Date().timeIntervalSince(date) > 86_400
+        isInterrupted(dir.lastPathComponent) || Date().timeIntervalSince(date) > 86_400
       else { continue }
       try? FileManager.default.removeItem(at: dir)
     }
@@ -359,40 +466,38 @@ struct ModelFile: Identifiable {
       throw Failure("model3.json が1つ入ったフォルダを選択してください")
     }
     let f = try ModelFile(url)
-    let refs = try JSONDecoder().decode(Document.self, from: Data(contentsOf: url)).FileReferences
     let dest = stage.appendingPathComponent("validated")
-    try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-    // Only files the model references are copied, from their validated locations. Audio, scripts
-    // or other unreferenced content in the source never reaches the library or a transfer.
-    var resolved = Dictionary(f.extras.map { ($0.name, $0.url) }, uniquingKeysWith: { a, _ in a })
-    var names = [refs.Moc] + refs.Textures + [refs.Physics].compactMap { $0 } + f.extras.map(\.name)
-    if let name = refs.DisplayInfo, let display = f.display {
-      resolved[name] = display
-      names.append(name)
-    }
-    for name in Set(names) {
-      guard !name.hasPrefix("/"), !name.split(separator: "/").contains("..") else {
-        throw Failure("ファイルの参照先が不正です")
-      }
-      // `init` validated the resolved location; copying it never carries a link along.
-      let src =
-        resolved[name]
-        ?? url.deletingLastPathComponent().appendingPathComponent(name).resolvingSymlinksInPath()
-      let target = dest.appendingPathComponent(name)
-      guard !fm.fileExists(atPath: target.path) else { continue }
-      try fm.createDirectory(
-        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try fm.copyItem(at: src, to: target)
-    }
-    try fm.copyItem(at: url, to: dest.appendingPathComponent("model.model3.json"))
-    try Data(f.name.utf8).write(to: dest.appendingPathComponent(".title"))
+    try f.copyReferences(to: dest)
     let check = try ModelFile(dest.appendingPathComponent("model.model3.json"))
     if let expected, check.id != expected { throw Failure("受信モデルが一致しません") }
     guard check.manifest == f.manifest else { throw Failure("付属ファイルを確認できません") }
     try Self.environment.verifyRendering(try PoseEngine(check).avatar)
-    let final = library.appendingPathComponent(UUID().uuidString)
-    try fm.moveItem(at: dest, to: final)
-    return try ModelFile(final.appendingPathComponent("model.model3.json"))
+    // Hidden from `scan` until `commit`, so an interrupted adoption never supersedes a model.
+    let candidate = library.appendingPathComponent(".\(session)_\(UUID().uuidString).candidate")
+    try fm.moveItem(at: dest, to: candidate)
+    return try ModelFile(candidate.appendingPathComponent("model.model3.json"))
+  }
+
+  private static let session = UUID().uuidString
+
+  /// Makes a new model returned by `install` visible to later launches, in one rename.
+  static func commit(_ candidate: ModelFile) throws -> ModelFile {
+    let fm = FileManager.default
+    let staged = candidate.meta.deletingLastPathComponent()
+    guard staged.pathExtension == "candidate" else { return candidate }
+    let final = staged.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try fm.moveItem(at: staged, to: final)
+    do { return try ModelFile(final.appendingPathComponent("model.model3.json")) } catch {
+      try? fm.removeItem(at: final)
+      throw error
+    }
+  }
+  /// A candidate of an earlier process was never confirmed and nothing will adopt it.
+  private static func isInterrupted(_ name: String) -> Bool {
+    guard name.hasPrefix("."), name.hasSuffix(".candidate") else { return false }
+    let ids = name.dropFirst().dropLast(".candidate".count).split(separator: "_")
+    return ids.count == 2 && ids.allSatisfy { UUID(uuidString: String($0)) != nil }
+      && ids[0] != session
   }
 
   /// Moves the staged directory into the place of `target` in one step where the volume allows

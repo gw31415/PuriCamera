@@ -11,7 +11,7 @@ enum ExpressionValidity: String, Codable {
 /// motions. Left and right are the tracked person's own and are never mirrored.
 struct ExpressionChannel: Identifiable {
   enum Kind: String, Codable, CaseIterable {
-    case standard = "標準", face = "実測", synthesized = "合成", pose = "姿勢", audio = "音声", idle = "演出"
+    case standard = "標準", face = "実測", synthesized = "合成", pose = "姿勢", audio = "音声", idle = "演出", inferred = "推論"
   }
   let id: String, name: String, group: String
   let low, neutral, high: Float
@@ -125,11 +125,22 @@ extension ExpressionChannel {
     ExpressionChannel("idle.saccadeY", "微小な視線移動 上下", "演出", low: -1, high: 1, .idle),
     ExpressionChannel("idle.nod", "発話の区切り", "演出", .idle),
   ]
+  /// Optional estimates (§10). They arrive in the frame and are never recomputed here.
+  private static let inferredTable: [(String, String, String)] = [
+    (InferenceChannel.mouthOpen, "推論の開口", "口"), (InferenceChannel.lipRound, "推論の唇の丸み", "唇"),
+    (InferenceChannel.lipWidth, "推論の唇の幅", "唇"), (InferenceChannel.lipClose, "推論の唇の閉鎖", "唇"),
+    (InferenceChannel.smile, "推論の笑顔", "表情"), (InferenceChannel.surprise, "推論の驚き", "表情"),
+    (InferenceChannel.confusion, "推論の困惑", "表情"), (InferenceChannel.laugh, "笑い声", "表情"),
+    (InferenceChannel.sigh, "ため息", "表情"),
+  ]
+  static let inferred: [ExpressionChannel] = inferredTable.map {
+    ExpressionChannel($0.0, $0.1, $0.2, low: $0.0 == InferenceChannel.lipWidth ? -1 : 0, .inferred)
+  }
   static let standard: [ExpressionChannel] = Channel.all.map { c in
     ExpressionChannel(c.id, c.name, c.group, low: c.angular ? -30 : c.eye || c.id == "ParamMouthOpenY" ? 0 : -1,
                       neutral: c.eye ? 1 : 0, high: c.angular ? 30 : 1, .standard)
   }
-  static let all: [ExpressionChannel] = standard + arkit + face + pose + audio + idle
+  static let all: [ExpressionChannel] = standard + arkit + face + pose + audio + idle + inferred
   static let dictionary: [String: ExpressionChannel] = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
   static func hasFace(_ values: [String: Float]) -> Bool {

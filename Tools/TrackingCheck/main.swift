@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 var checks = 0
 func expect(_ condition: Bool, _ message: String, line: UInt = #line) {
@@ -15,6 +16,30 @@ func started() -> TrackingState {
   var s = TrackingState()
   _ = update(&s, true)
   return s
+}
+
+do {
+  var camera = started()
+  let front = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+  let turned = simd_quatf(angle: 1, axis: SIMD3<Float>(0, 1, 0))
+  let moved = SIMD3<Float>(1, 0, 0)
+  for _ in 0..<29 { _ = camera.center.sample(turned, moved, manual: false) }
+  camera.interrupt()
+  expect(camera.frame(capture: 1) && camera.center.empty, "implicit recovery drops partial center")
+  for _ in 0..<30 { _ = camera.center.sample(front, .zero, manual: false) }
+  expect(camera.center.orientation?.angle == 0 && camera.center.position == SIMD3<Float>.zero,
+         "automatic center uses only recovered samples")
+  camera.center.beginManual()
+  for _ in 0..<29 { _ = camera.center.sample(front, .zero, manual: true) }
+  _ = camera.fail(.stalled)
+  _ = camera.retry()
+  expect(update(&camera, true) == .start, "restart during manual calibration")
+  for _ in 0..<29 {
+    expect(!camera.center.sample(turned, moved, manual: true), "manual retry needs a fresh window")
+  }
+  expect(camera.center.position == SIMD3<Float>.zero, "completed center survives retry")
+  expect(camera.center.sample(turned, moved, manual: true) && camera.center.position == moved,
+         "manual center commits only new samples")
 }
 
 // Demand: the standalone preview needs no listener, pairing or call.
@@ -116,5 +141,86 @@ s = started()
 expect(s.fail(.failed("x")) == .stop && s.issue == .failed("x"), "failed")
 expect(update(&s, true) == .none, "no loop")
 expect(update(&s, false) == .none && update(&s, true) == .start, "new demand")
+
+// Sustained missing face: guidance with retry, session kept, automatic recovery.
+func stream(_ s: inout TrackingState, from: Int, to: Int) {
+  for i in from...to {
+    _ = s.frame(capture: Double(i))
+    s.tick(at: Double(i))
+  }
+}
+s = started()
+stream(&s, from: 1, to: 5)
+expect(s.issue == nil && s.label(at: 5) == "顔を探しています", "brief search is not an error")
+stream(&s, from: 6, to: 6)
+expect(s.issue == .noFace && s.running && TrackingIssue.noFace.canRetry, "sustained loss")
+expect(update(&s, true) == .none, "no automatic restart")
+_ = s.frame(capture: 7)
+s.face(received: 7)
+expect(s.issue == nil && s.fresh(at: 7), "face returns by itself")
+
+// Anchor loss on a current frame drops the face at once, without a notice.
+_ = s.frame(capture: 8)
+s.faceMissing()
+s.tick(at: 7.1)
+expect(!s.fresh(at: 7.1) && s.issue == nil, "no stale face")
+s.face(received: 7.2)
+stream(&s, from: 9, to: 12)
+expect(s.issue == nil, "loss timer restarts after a face")
+
+// Frames stop after arriving: stalled notice, cleared by a newer frame.
+s = started()
+_ = s.frame(capture: 1)
+s.face(received: 10)
+s.tick(at: 10)
+s.tick(at: 12.9)
+expect(s.issue == nil, "short gap")
+s.tick(at: 13)
+expect(s.issue == .stalled && s.running && !s.fresh(at: 10.1), "silent stall")
+expect(!s.frame(capture: 1) && s.issue == .stalled, "old frame does not recover")
+expect(s.frame(capture: 2) && s.issue == nil, "stream resumed")
+s.tick(at: 20)
+expect(s.issue == nil, "loss timing restarts after a stall")
+
+// Retry acts once; a repeated tap does nothing.
+s.tick(at: 23)
+expect(s.issue == .stalled && s.retry() == .stop, "retry")
+expect(update(&s, true) == .start && s.issue == nil, "new session")
+expect(s.retry() == nil && s.running, "repeated retry ignored")
+
+// Interruption takes precedence and resets the timers.
+_ = s.frame(capture: 30)
+s.tick(at: 30)
+s.interrupt()
+s.tick(at: 60)
+expect(s.issue == .interrupted, "interrupted, not stalled")
+_ = s.frame(capture: 31)
+s.tick(at: 61)
+expect(s.issue == nil, "fresh timers after interruption")
+
+// Camera timestamps on uptime pass through unchanged, including delivery delay.
+var clock = CaptureClock()
+expect(clock.align(100, now: 100.02) == 100, "ordinary timestamp")
+expect(clock.align(100.033, now: 100.4) == 100.033, "late delivery unchanged")
+
+// An offset clock is shifted onto uptime, in either direction.
+for offset in [-5000.0, 5000.0] {
+  clock = CaptureClock()
+  let first = clock.align(100 + offset, now: 100)
+  expect(abs(first - 100) < 1e-6, "offset aligned")
+  let next = clock.align(100.1 + offset, now: 100.13)
+  expect(abs(next - 100.1) < 1e-6, "frame spacing kept")
+}
+
+// The motion wait ends on local time, whatever the camera clock says.
+expect(CaptureClock.awaitsMotion(since: 100, now: 100.49), "brief wait")
+expect(!CaptureClock.awaitsMotion(since: 100, now: 100.5), "delayed clock does not hang")
+
+// An interruption keeps the clock; only a new session replaces it.
+clock = CaptureClock()
+_ = clock.align(10, now: 100)
+expect(clock.align(11, now: 101.5) == 101, "lag kept after a short gap")
+clock = CaptureClock()
+expect(clock.align(200, now: 200.01) == 200, "new session forgets lag")
 
 print("Tracking check passed: \(checks) assertions")
