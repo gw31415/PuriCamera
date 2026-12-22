@@ -1,10 +1,12 @@
 import ARKit
+import AVFoundation
 import CoreMotion
 import Network
 import SwiftUI
 
 final class Tracker: NSObject, ARSessionDelegate {
-  let ar = ARSession()
+  private var ar: ARSession?
+  private var tracking = TrackingState()
   private let motion = CMMotionManager()
   private var rotation = RotationFilter()
   var mounted: (String) -> Void = { _ in }
@@ -49,21 +51,22 @@ final class Tracker: NSObject, ARSessionDelegate {
   var peers = [UUID: Link](), requests = [UUID: Packet]()
   var avatar: Avatar?
   var tick: DispatchSourceTimer?
-  var publish: (String, Bool, Mode?, Bool, Bool) -> Void = { _, _, _, _, _ in }
+  var publish: (String, Bool, Mode?, Bool, Bool, TrackingIssue?) -> Void = { _, _, _, _, _, _ in }
   var paused = Set<UUID>()
   var committed: UUID?
   var renderQueue = DispatchQueue(label: "avatar.gpu", qos: .userInitiated)
   var engine = VideoEngine()
   var began = 0.0
-  private var interrupted = false
-  private var hasFace = false
-  private var lastStatus = ""
+  private var lastStatus = "単体モード"
+  private var shown: (String?, Bool) = (nil, false)
   func status(_ text: String) {
     lastStatus = text
+    let time = now()
+    let fresh = tracking.fresh(at: time)
+    shown = (tracking.label(at: time), fresh)
     publish(
-      interrupted ? "カメラ中断中" : streaming && !hasFace ? "顔を探しています" : text, listener != nil,
-      committed.flatMap { requests[$0]?.mode }, streaming && hasFace && !interrupted,
-      !interrupted && hasFace && (committed.map { !paused.contains($0) } ?? false))
+      shown.0 ?? text, listener != nil, committed.flatMap { requests[$0]?.mode }, fresh,
+      fresh && (committed.map { !paused.contains($0) } ?? false), tracking.issue)
   }
   var streaming = false
   var preference: (Route) -> Void = { _ in }
@@ -72,7 +75,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     peers[id]?.send(Packet(kind: "request", id: p.id, mode: m, policy: route))
   }
   var face = [String: Float]()
-  var seen = 0.0, seq: UInt64 = 0, encoding = false
+  var seq: UInt64 = 0, encoding = false
   var neutral: simd_quatf?, samples: Float = 0
   var pose: PoseEngine?
   func switchModel(_ pipeline: PoseEngine) {
@@ -127,43 +130,88 @@ final class Tracker: NSObject, ARSessionDelegate {
   }
   func syncCamera() {
     let wanted =
-      foreground
-      && (calibrationID != nil || Studio.shared.localWatching
-        || (listener != nil
-          && (Studio.shared.remoteWatching || requests.keys.contains { !paused.contains($0) })))
-    guard wanted != streaming else { return }
-    guard !wanted || ARFaceTrackingConfiguration.isSupported else {
-      status("顔追跡が利用できません")
-      return
+      TrackingDemand(
+        foreground: foreground, calibrating: calibrationID != nil,
+        localPreview: Studio.shared.localWatching, listening: listener != nil,
+        remotePreview: Studio.shared.remoteWatching,
+        activeRequests: requests.keys.contains { !paused.contains($0) }
+      ).wanted
+    // The tick follows demand, so a paired Mac still gets neutral frames without a camera.
+    let changed = wanted != streaming
+    if changed {
+      streaming = wanted
+      if wanted { startTicking() } else { stopTicking() }
     }
-    interrupted = false
-    hasFace = false
-    streaming = wanted
-    if wanted {
-      let t = DispatchSource.makeTimerSource(queue: work)
-      tick = t
-      t.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
-      t.setEventHandler { [weak self] in self?.frame() }
-      t.resume()
-      beginMotion()
-      ar.delegateQueue = work
-      ar.delegate = self
-      let config = ARFaceTrackingConfiguration()
-      config.maximumNumberOfTrackedFaces = 1
-      ar.run(config, options: [.resetTracking, .removeExistingAnchors])
-      status("顔追跡中")
-    } else {
-      tick?.cancel()
-      tick = nil
-      generation += 1
-      motion.stopDeviceMotionUpdates()
-      ar.pause()
-      ar.delegate = nil
-      engine = VideoEngine()
-      encoding = false
-      face = [:]
-      seen = 0
+    let access: CameraAccess =
+      switch AVCaptureDevice.authorizationStatus(for: .video) {
+      case .authorized: .granted
+      case .notDetermined: .undetermined
+      default: .denied
+      }
+    let action = tracking.update(
+      wanted: wanted, access: access, supported: ARFaceTrackingConfiguration.isSupported)
+    switch action {
+    case .requestAccess:
+      AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+        work.async {
+          self?.tracking.accessAnswered()
+          self?.syncCamera()
+        }
+      }
+    case .start: runSession()
+    case .stop: endSession()
+    case .none: break
+    }
+    if changed && !wanted {
       status(listener == nil ? "単体モード" : committed == nil ? "Macからの接続待ち" : "Macの外部アプリ待ち")
+    } else {
+      status(action == .start ? "顔追跡中" : lastStatus)
+    }
+  }
+  func retryCamera() {
+    if tracking.reset() == .stop { endSession() }
+    syncCamera()
+  }
+  private func startTicking() {
+    let t = DispatchSource.makeTimerSource(queue: work)
+    tick = t
+    t.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
+    t.setEventHandler { [weak self] in self?.frame() }
+    t.resume()
+    beginMotion()
+  }
+  private func stopTicking() {
+    tick?.cancel()
+    tick = nil
+    generation += 1
+    motion.stopDeviceMotionUpdates()
+    engine = VideoEngine()
+    encoding = false
+  }
+  /// A new session per run: callbacks still queued from an old one fail the identity check.
+  private func runSession() {
+    let session = ARSession()
+    ar = session
+    session.delegateQueue = work
+    session.delegate = self
+    let config = ARFaceTrackingConfiguration()
+    config.maximumNumberOfTrackedFaces = 1
+    session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    watchFrames()
+  }
+  private func endSession() {
+    ar?.delegate = nil
+    ar?.pause()
+    ar = nil
+    face = [:]
+    Studio.shared.sample([:])
+  }
+  private func watchFrames() {
+    guard let token = tracking.watchdog else { return }
+    work.asyncAfter(deadline: .now() + TrackingState.startupLimit) { [weak self] in
+      guard let self, self.tracking.timeout(token) else { return }
+      self.endSession()
+      self.status(self.lastStatus)
     }
   }
   func accept(_ c: NWConnection) {
@@ -245,21 +293,11 @@ final class Tracker: NSObject, ARSessionDelegate {
     listener?.cancel()
     listener = nil
     streaming = false
-    interrupted = false
-    hasFace = false
-    tick?.cancel()
-    tick = nil
-    generation += 1
-    motion.stopDeviceMotionUpdates()
-    ar.pause()
-    ar.delegate = nil
+    stopTicking()
+    if tracking.reset() == .stop { endSession() }
     for l in Array(peers.values) { l.close() }
-    engine = VideoEngine()
     committed = nil
     avatar = nil
-    encoding = false
-    face = [:]
-    seen = 0
     pose = nil
     Studio.shared.attach(nil)
     Studio.shared.changed = nil
@@ -281,6 +319,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     guard foreground, calibrationID == nil else { return }
     let id = UUID()
     calibrationID = id
+    if tracking.failure != nil { _ = tracking.reset() }
     candidate = nil
     count = 0
     reportCalibration("正面を確認中")
@@ -301,30 +340,36 @@ final class Tracker: NSObject, ARSessionDelegate {
     neutral = nil
   }
   func session(_ session: ARSession, didFailWithError error: Error) {
-    stop(error.localizedDescription)
+    guard session === ar else { return }
+    // Only the camera failed. The link and the preview request stay for a retry.
+    let denied = (error as? ARError)?.code == .cameraUnauthorized
+    if tracking.fail(denied ? .denied : .failed(error.localizedDescription)) == .stop {
+      endSession()
+    }
+    status(lastStatus)
   }
+  // No pause here: ARKit resumes an interrupted session by itself.
   func sessionWasInterrupted(_ session: ARSession) {
-    guard streaming else { return }
-    interrupted = true
-    seen = 0
-    hasFace = false
-    status("カメラ中断中")
+    guard session === ar else { return }
+    tracking.interrupt()
+    face = [:]
+    status(lastStatus)
   }
   func sessionInterruptionEnded(_ session: ARSession) {
-    if streaming {
-      interrupted = false
-      if calibrationID == nil {
-        if samples < 30 { calibrate() }
-      } else {
-        count = 0
-        candidate = nil
-      }
-      status("顔追跡中")
+    guard session === ar else { return }
+    tracking.interruptionEnded()
+    watchFrames()
+    if calibrationID == nil {
+      if samples < 30 { calibrate() }
+    } else {
+      count = 0
+      candidate = nil
     }
+    status(lastStatus)
   }
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
-    guard streaming, !interrupted, let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first,
-      a.isTracked
+    guard session === ar, tracking.frame(capture: frame.timestamp),
+      let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked
     else { return }
     let cam = frame.camera
     let portrait = cam.viewMatrix(for: .portrait)
@@ -371,12 +416,15 @@ final class Tracker: NSObject, ARSessionDelegate {
         - b(.mouthFrownRight), "ParamBrowLY": b(.browInnerUp) - b(.browDownLeft),
       "ParamBrowRY": b(.browInnerUp) - b(.browDownRight),
     ]
-    seen = frame.timestamp
+    tracking.face(received: now())
   }
   func frame() {
     let heat = ProcessInfo.processInfo.thermalState
     if heat == .critical {
       stop("端末が高温です")
+      // Resuming after overheating takes an explicit retry.
+      _ = tracking.fail(.failed("端末が高温です。冷えてから再試行してください。"))
+      status(lastStatus)
       return
     }
 
@@ -391,11 +439,9 @@ final class Tracker: NSObject, ARSessionDelegate {
       }
       return
     }
-    let fresh = !interrupted && seen > 0 && now() - seen <= 0.3
-    if fresh != hasFace {
-      hasFace = fresh
-      status(lastStatus)
-    }
+    let time = now()
+    let fresh = tracking.fresh(at: time)
+    if (tracking.label(at: time), fresh) != shown { status(lastStatus) }
     let raw = fresh ? face : [:]
     Studio.shared.sample(raw)
     guard let avatar, let pose, requests.keys.contains(where: { !paused.contains($0) }) else {
@@ -488,6 +534,7 @@ final class PhoneState: ObservableObject {
     work.async { t.request(next, route: r) }
   }
   @Published var message = "単体モード"
+  @Published var camera: TrackingIssue?
   @Published var running = false
   @Published var tracking = false
   @Published var calibration: String?
@@ -519,13 +566,14 @@ final class PhoneState: ObservableObject {
       if self.foreground { self.activate() }
     }
     tracker.mounted = { [weak self] text in DispatchQueue.main.async { self?.mount = text } }
-    tracker.publish = { [weak self] text, running, mode, tracking, live in
+    tracker.publish = { [weak self] text, running, mode, tracking, live, camera in
       DispatchQueue.main.async {
         self?.message = text
         self?.running = running
         self?.mode = mode
         self?.tracking = tracking
         self?.live = live
+        self?.camera = camera
       }
     }
   }
@@ -560,6 +608,7 @@ struct Dashboard: View {
   @State private var previewIdentity = UUID()
   @State private var expanded = false
   @State private var page: Page?
+  @Environment(\.openURL) private var openURL
   var pairing: some View {
     PairControls(flow: state.flow, saved: state.code, forget: state.forget)
   }
@@ -571,12 +620,14 @@ struct Dashboard: View {
           Circle().fill(state.live ? .red : state.tracking ? .green : .secondary).frame(
             width: 9, height: 9)
           Text(
-            state.calibration == "再試行"
-              ? "顔を検出できませんでした"
-              : state.calibration
-                ?? (state.live
-                  ? "配信中"
-                  : state.tracking ? (state.mode == nil ? "追跡中" : "プレビュー中") : state.message)
+            state.camera != nil
+              ? state.message
+              : state.calibration == "再試行"
+                ? "顔を検出できませんでした"
+                : state.calibration
+                  ?? (state.live
+                    ? "配信中"
+                    : state.tracking ? (state.mode == nil ? "追跡中" : "プレビュー中") : state.message)
           ).font(
             .subheadline.bold()
           ).lineLimit(1).minimumScaleFactor(0.75)
@@ -597,6 +648,7 @@ struct Dashboard: View {
       } else {
         InlineModel(covered: page != nil).id(previewIdentity).frame(maxHeight: expanded ? 300 : 428)
       }
+      if let issue = state.camera, !state.registering { cameraNotice(issue) }
       Spacer(minLength: 0)
       HStack {
         Label("顔追跡中", systemImage: "faceid")
@@ -606,6 +658,22 @@ struct Dashboard: View {
         .opacity(state.tracking ? 1 : 0).accessibilityHidden(!state.tracking)
     }.padding(.horizontal, 20).padding(.vertical, 10).frame(
       maxWidth: .infinity, maxHeight: .infinity)
+  }
+  private func cameraNotice(_ issue: TrackingIssue) -> some View {
+    VStack(spacing: 8) {
+      Text(issue.reason).font(.footnote).multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+      if issue == .denied {
+        Button("設定を開く", systemImage: "gear") {
+          if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+        }.buttonStyle(.bordered)
+      } else if issue.canRetry {
+        Button("再試行", systemImage: "arrow.clockwise") {
+          let t = state.tracker
+          work.async { t.retryCamera() }
+        }.buttonStyle(.bordered)
+      }
+    }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
   }
   var controls: some View {
     VStack(spacing: 14) {
