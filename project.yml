@@ -8,10 +8,14 @@ settings:
   DEVELOPMENT_TEAM: P5X9736J6B
   CODE_SIGN_STYLE: Automatic
   MARKETING_VERSION: 1.0
-  CURRENT_PROJECT_VERSION: 11
+  CURRENT_PROJECT_VERSION: 12
   ENABLE_USER_SCRIPT_SANDBOXING: YES
   HEADER_SEARCH_PATHS: $(SRCROOT)/Core
   GCC_PREPROCESSOR_DEFINITIONS: $(inherited) PSM_COMPAT_VERSION=0x05010000L
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.19
 targetTemplates:
   client:
     sources:
@@ -29,6 +33,8 @@ targets:
     type: application
     platform: iOS
     sources: [Phone]
+    dependencies:
+      - package: ZIPFoundation
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: dev.amas.PuriCamera.iOS
       TARGETED_DEVICE_FAMILY: 1
@@ -51,6 +57,7 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: dev.amas.PuriCamera.macOS
     dependencies:
+      - package: ZIPFoundation
       - target: dev.amas.PuriCamera.macOS.Camera
         embed: true
     info:

@@ -65,6 +65,12 @@ final class CameraOut {
     else { return nil }
     return s?.takeRetainedValue() as String?
   }
+  var available: Bool {
+    ids(UInt32(kCMIOObjectSystemObject), UInt32(kCMIOHardwarePropertyDevices)).contains { d in
+      text(d, UInt32(kCMIODevicePropertyDeviceUID))?.lowercased()
+        == cameraID.uuidString.lowercased()
+    }
+  }
   func start() throws {
     if queue != nil { return }
     for d in ids(UInt32(kCMIOObjectSystemObject), UInt32(kCMIOHardwarePropertyDevices)) {

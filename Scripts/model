@@ -12,3 +12,5 @@ curl -fLsS https://cubism.live2d.com/sample-data/bin/hiyori/hiyori_ja.zip -o "$d
 echo "fb618385ef225402aa9e0c9c8ec569261b973f3cd9bbbe96ef1c6f09f0ba11d0  $dir/hiyori.zip" | shasum -a 256 -c -
 ditto -x -k "$dir/hiyori.zip" "$dir/files"
 cp -R "$dir/files/hiyori_pro/runtime" Hiyori
+
+cp -R "$dir/files/hiyori_free/runtime" Hiyori/Free

@@ -30,13 +30,14 @@ final class Dynamics {
   typealias V = SIMD2<Float>
   let chains: [Chain]
   var positions = [[V]](), velocity = [[V]]()
-  init() throws {
-    guard
-      let url = Bundle.main.url(
-        forResource: "hiyori_pro_t11", withExtension: "physics3.json", subdirectory: "Hiyori")
-    else { throw Failure("物理設定がありません") }
+  init(_ file: ModelFile) throws {
+    guard let url = file.physics else {
+      chains = []
+      return
+    }
     chains = try JSONDecoder().decode(File.self, from: Data(contentsOf: url)).PhysicsSettings
     for c in chains {
+      guard !c.Vertices.isEmpty else { throw Failure("物理演算の頂点がありません") }
       var y: Float = 0
       positions.append(
         c.Vertices.map { v in

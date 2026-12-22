@@ -3,10 +3,8 @@ import Network
 import SwiftUI
 import os
 
-extension Mode {
-  var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "近接") }
-}
 final class Path {
+  var info: Packet?
   var usbID = "", idleStart = false
   var sentPolicy: Route?
   let id = UUID(), mode: Mode
@@ -65,6 +63,7 @@ final class Session {
     candidate?.close()
     active?.close()
     active = nil
+    Studio.shared.attach(nil)
     candidate = nil
     lastSequence = 0
     paused = false
@@ -100,6 +99,7 @@ final class Session {
       }
     } else if active === r {
       active = nil
+      Studio.shared.attach(nil)
       r.close()
       if candidate == nil {
         if discovery != nil && policy == .auto && r.mode.usb {
@@ -125,7 +125,8 @@ final class Session {
     update("準備中　" + m.label)
     do {
 
-      if avatar == nil { avatar = try Avatar() }
+      guard let f = Studio.shared.file else { throw Failure("モデルがありません") }
+      if avatar?.fingerprint != f.id { avatar = try Avatar(f) }
       try camera.start()
       r.usbID = udid
       work.asyncAfter(deadline: .now() + (m.usb ? 3 : 5)) { [weak self, weak r] in
@@ -169,6 +170,7 @@ final class Session {
       r.link?.send(
         Packet(
           kind: "prepare", id: r.id, mode: r.mode, hash: a.fingerprint, seq: r.idleStart ? 1 : 0,
+          image: Data(Studio.shared.files.map(\.id).joined(separator: ",").utf8),
           policy: self.policy))
     }
     l.closed = { [weak self, weak r, weak l] s in
@@ -237,6 +239,8 @@ final class Session {
     guard r === candidate, r.link?.dead == false else { return }
     let old = active
     active = r
+    Studio.shared.attach { [weak r] packet in r?.link?.send(packet) }
+    if let info = r.info { Studio.shared.receive(info) }
     paused = r.idleStart
     attempted.removeAll()
     candidate = nil
@@ -249,6 +253,11 @@ final class Session {
   }
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
+    if p.kind == "studio" { r.info = p }
+    if ["studio", "sample", "rejected"].contains(p.kind) {
+      if r === active { Studio.shared.receive(p) }
+      return
+    }
     if p.kind == "mismatch" {
       fail(r, "モデルが一致しません")
       return
@@ -278,14 +287,17 @@ final class Session {
       r.latest = p
       return
     }
+    let source = p.hash.isEmpty ? Studio.shared.file : Studio.shared.files.first { $0.id == p.hash }
     r.drawing = true
     r.gpu.async { [weak self] in
       let image: CVPixelBuffer?
       if r.mode.phone {
         image = p.image.flatMap(r.codec.decode)
       } else {
-        if r.renderer == nil { r.renderer = try? Renderer(Avatar()) }
-        image = r.renderer?.draw(p.values)
+        if let source, r.renderer?.avatar.fingerprint != source.id {
+          r.renderer = try? Renderer(Avatar(source))
+        }
+        image = source == nil ? nil : r.renderer?.draw(p.values)
       }
       let gpuTime = r.renderer?.gpuTime ?? 0
       work.async { [weak self] in
@@ -326,6 +338,15 @@ final class Session {
 final class HostState: ObservableObject {
   static let shared = HostState()
   let engine = Session(), activation = Activation()
+  @Published var destination: Page? = .settings
+  @Published var extensionReady = false
+  func checkExtension() {
+    work.async {
+      let probe = CameraOut()
+      let ready = probe.available
+      DispatchQueue.main.async { self.extensionReady = ready }
+    }
+  }
   @Published var route =
     Route(rawValue: UserDefaults.standard.string(forKey: "route") ?? "") ?? .auto
   @Published var phone = UserDefaults.standard.bool(forKey: "phoneRender")
@@ -336,6 +357,7 @@ final class HostState: ObservableObject {
   @Published var current: Mode?
   @Published var busy = false
   @Published var stats = ""
+  @Published var extensionStatus = ""
   @Published var message = "停止中"
   @Published var code = Pair.load()
 
@@ -365,7 +387,8 @@ final class HostState: ObservableObject {
     }
     engine.metrics = { [weak self] text in DispatchQueue.main.async { self?.stats = text } }
     activation.note = { [weak self] s in
-      self?.message = s
+      self?.extensionStatus = s
+      self?.checkExtension()
       Logger().notice("Puri status \(s,privacy:.public)")
     }
     engine.signal = { [weak self] s, m, b in
@@ -422,45 +445,147 @@ final class LaunchDelegate: NSObject, NSApplicationDelegate {
 }
 @main struct HostApp: App {
   @NSApplicationDelegateAdaptor(LaunchDelegate.self) var delegate
-  @StateObject var state = HostState.shared
+  @ObservedObject var state = HostState.shared
   var body: some Scene {
     MenuBarExtra("PuriCamera", systemImage: state.current == nil ? "video" : "video.fill") {
-      VStack(alignment: .leading, spacing: 14) {
-        Text("PuriCamera").font(.title2.bold())
-        Text(state.current?.label ?? "未接続").font(.headline)
-        if !state.stats.isEmpty { Text(state.stats).font(.caption.monospacedDigit()) }
-        Text(state.registering ? "ペアリング中" : state.message).foregroundStyle(.secondary)
-        if !state.code.isEmpty && !state.registering {
-          Picker(
-            "描画", selection: Binding(get: { state.phone }, set: { state.change(state.route, $0) })
-          ) {
-            Text("Mac").tag(false)
-            Text("iPhone").tag(true)
-          }.pickerStyle(.segmented)
-          Picker(
-            "接続", selection: Binding(get: { state.route }, set: { state.change($0, state.phone) })
-          ) {
-            ForEach(Route.allCases, id: \.self) { r in Text(r.rawValue).tag(r) }
-          }.pickerStyle(.segmented)
-          if state.enabled {
-            Button("再接続") { state.change(state.route, state.phone) }
-            Button("停止") { state.stop() }
-          } else {
-            Button("自動接続を再開") { state.start() }
-          }
-        }
-        PairControls(flow: state.flow, saved: state.code, forget: state.forget)
-        Divider()
-        HStack {
-          Button("カメラ拡張を有効化") { state.activation.install() }
-          Spacer()
-          Button("終了") {
-            let e = state.engine
-            work.sync { e.disable() }
-            NSApp.terminate(nil)
-          }
-        }
-      }.padding(18).frame(width: 340)
+      QuickMenu(state: state)
     }.menuBarExtraStyle(.window)
+    Window("PuriCamera", id: "studio") {
+      Workspace(state: state).frame(minWidth: 650, minHeight: 470)
+    }.defaultSize(width: 880, height: 620)
+  }
+}
+struct QuickMenu: View {
+  @ObservedObject var state: HostState
+  @ObservedObject var studio = Studio.shared
+  @Environment(\.openWindow) var openWindow
+  func open(_ p: Page) {
+    state.destination = p
+    openWindow(id: "studio")
+    NSApp.activate(ignoringOtherApps: true)
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Label("PuriCamera", systemImage: "faceid").font(.title2.bold())
+        Spacer()
+        Button {
+          open(.settings)
+        } label: {
+          Image(systemName: "gearshape")
+        }.buttonStyle(.plain).help("設定")
+      }
+      HStack(spacing: 14) {
+        ModelBadge(file: studio.selected).frame(width: 76, height: 76)
+        VStack(alignment: .leading, spacing: 8) {
+          Text(studio.selected?.name ?? "モデル").font(.headline)
+          HStack {
+            Button("ライブ", systemImage: "video.fill") { open(.live) }.buttonStyle(.borderedProminent)
+            Button("静止画", systemImage: "camera") { open(.photo) }
+          }.disabled(!studio.connected)
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(14).background(
+        LinearGradient(
+          colors: [.cyan.opacity(0.16), .indigo.opacity(0.15), .pink.opacity(0.12)],
+          startPoint: .topLeading, endPoint: .bottomTrailing),
+        in: RoundedRectangle(cornerRadius: 16))
+      HStack {
+        Circle().fill(state.current == nil ? Color.secondary : .green).frame(width: 8, height: 8)
+        Text(state.message).font(.callout.weight(.medium)).fixedSize(
+          horizontal: false, vertical: true)
+        Spacer()
+        if let m = state.current { Text(m.label).font(.caption).foregroundStyle(.secondary) }
+      }
+      if state.code.isEmpty || state.registering {
+        Button("ペアリングを開く", systemImage: "link") { open(.pair) }.buttonStyle(.borderedProminent)
+      } else {
+        HStack {
+          ForEach([Page.face, .models, .parameters]) { p in StudioButton(page: p, open: open) }
+        }
+        Divider()
+        RoutePicker(
+          route: Binding(get: { state.route }, set: { state.change($0, state.phone) }),
+          phone: Binding(get: { state.phone }, set: { state.change(state.route, $0) }))
+        HStack {
+          if state.enabled {
+            Button {
+              state.change(state.route, state.phone)
+            } label: {
+              Label("再接続", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+            }
+            Button(role: .destructive) {
+              state.stop()
+            } label: {
+              Label("停止", systemImage: "stop.fill").frame(maxWidth: .infinity)
+            }
+          } else {
+            Button("自動接続を再開", systemImage: "power") { state.start() }
+          }
+        }.controlSize(.large)
+      }
+      Divider()
+      HStack {
+        Button(
+          state.extensionReady ? "拡張は有効" : "カメラ拡張を設定",
+          systemImage: state.extensionReady ? "checkmark.circle" : "puzzlepiece.extension"
+        ) { open(.settings) }.foregroundStyle(state.extensionReady ? Color.green : .accentColor)
+        Spacer()
+        Button("終了", systemImage: "power") {
+          work.sync { state.engine.disable() }
+          NSApp.terminate(nil)
+        }
+      }.buttonStyle(.plain).font(.callout)
+    }.padding(18).frame(width: 364).onAppear { state.checkExtension() }
+  }
+}
+struct Workspace: View {
+  @ObservedObject var state: HostState
+  @ObservedObject var studio = Studio.shared
+  @Environment(\.scenePhase) var phase
+  var body: some View {
+    NavigationSplitView {
+      List(Page.allCases, selection: $state.destination) { p in
+        Label(p.rawValue, systemImage: p.icon).tag(p)
+      }.navigationSplitViewColumnWidth(min: 153, ideal: 180)
+    } detail: {
+      let p = state.destination ?? .settings
+      NavigationStack {
+        Group {
+          switch p {
+          case .settings:
+            Form {
+              Section("カメラ拡張") {
+                Label(
+                  state.extensionReady ? "有効" : "有効化が必要です",
+                  systemImage: state.extensionReady
+                    ? "checkmark.circle.fill" : "puzzlepiece.extension")
+                if !state.extensionStatus.isEmpty { Text(state.extensionStatus) }
+                if !state.extensionReady { Button("カメラ拡張を有効化") { state.activation.install() } }
+                Button("システム設定を開く") {
+                  if let url = URL(
+                    string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+                  {
+                    NSWorkspace.shared.open(url)
+                  }
+                }
+              }
+              Section("接続状況") {
+                Text(state.message)
+                if !state.stats.isEmpty { Text(state.stats).monospacedDigit() }
+              }
+            }.formStyle(.grouped).onAppear { state.checkExtension() }
+          case .pair:
+            VStack(spacing: 20) {
+              Image(systemName: "macbook.and.iphone").font(.system(size: 52)).foregroundStyle(.blue)
+              Text("iPhoneとペアリング").font(.title.bold())
+              PairControls(flow: state.flow, saved: state.code, forget: state.forget)
+            }.padding(30)
+          default: CommonPage(page: p)
+          }
+        }.navigationTitle(p.rawValue)
+      }.id(p)
+    }.modifier(StudioAlert()).onChange(of: phase) { _, v in
+      if v == .active { state.checkExtension() }
+    }
   }
 }

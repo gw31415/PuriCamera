@@ -80,6 +80,7 @@ final class Introduction {
 }
 
 final class Enrollment: ObservableObject {
+  @Published var deadline = Date()
   @Published var busy = false
   @Published var digits = ""
   @Published var note = ""
@@ -97,6 +98,7 @@ final class Enrollment: ObservableObject {
   private let type = service
   func begin() {
     guard !busy else { return }
+    deadline = Date().addingTimeInterval(90)
     busy = true
     beginRegistration?()
     digits = ""
@@ -239,7 +241,21 @@ struct PairControls: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       if flow.busy {
-        if !flow.digits.isEmpty { Text(flow.digits).font(.title.monospacedDigit().bold()) }
+        if !flow.digits.isEmpty {
+          Text("両方の番号を確認").font(.headline)
+          HStack(spacing: 5) {
+            ForEach(Array(flow.digits.enumerated()), id: \.offset) { _, digit in
+              Text(String(digit)).font(.title2.monospacedDigit().bold()).frame(
+                maxWidth: 36, minHeight: 48
+              ).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            }
+          }
+        }
+        if flow.deadline > Date() {
+          Text(
+            timerInterval: flow.deadline.addingTimeInterval(-90)...flow.deadline, countsDown: true
+          ).monospacedDigit().font(.caption)
+        }
         Text(flow.note).font(.caption)
         HStack {
           if !flow.digits.isEmpty && !flow.approved { Button("番号が一致") { flow.confirm() } }

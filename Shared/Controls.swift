@@ -1,0 +1,530 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+private func previewVisible(_ phase: ScenePhase) -> Bool {
+  #if os(macOS)
+    return phase != .background
+  #else
+    return phase == .active
+  #endif
+}
+
+enum Page: String, CaseIterable, Identifiable, Hashable {
+  case live = "ライブプレビュー"
+  case photo = "静止画"
+  case face = "顔入力"
+  case parameters = "Live2D"
+  case models = "モデル"
+  case pair = "ペアリング"
+  case settings = "設定"
+  var id: String { rawValue }
+  var icon: String {
+    switch self {
+    case .live: return "video.fill"
+    case .photo: return "camera"
+    case .face: return "faceid"
+    case .parameters: return "slider.horizontal.3"
+    case .models: return "square.3.layers.3d"
+    case .pair: return "link"
+    case .settings: return "gearshape"
+    }
+  }
+}
+struct StudioButton: View {
+  let page: Page
+  let open: (Page) -> Void
+  var body: some View {
+    Button {
+      open(page)
+    } label: {
+      Label(page.rawValue, systemImage: page.icon).font(.callout.weight(.medium)).lineLimit(1)
+        .minimumScaleFactor(0.75).frame(maxWidth: .infinity, minHeight: 24)
+    }
+  }
+}
+struct RoutePicker: View {
+  @Binding var route: Route
+  @Binding var phone: Bool
+  var body: some View {
+    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
+      GridRow {
+        Text("描画先")
+        Picker("描画先", selection: $phone) {
+          Text("Mac").tag(false)
+          Text("iPhone").tag(true)
+        }
+      }
+      GridRow {
+        Text("接続方法")
+        Picker("接続方法", selection: $route) {
+          ForEach(Route.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+      }
+    }.font(.callout).pickerStyle(.segmented).labelsHidden()
+  }
+}
+struct Monitor: View {
+  @ObservedObject var display = Studio.shared.preview
+  var key: String?
+  var body: some View {
+    Color(red: 0.12, green: 0.18, blue: 0.26)
+      .aspectRatio(16 / 9, contentMode: .fit)
+      .overlay {
+        if let frame = display.image {
+          Image(decorative: frame, scale: 1).resizable().scaledToFit()
+        } else {
+          ProgressView().tint(.white)
+        }
+      }
+      .overlay(alignment: .bottomTrailing) {
+        if let key, let v = display.value[key] {
+          Text(v.formatted(.number.precision(.fractionLength(2)))).monospacedDigit().font(
+            .caption.bold()
+          ).padding(7).background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
+            .padding(8)
+        }
+      }.clipShape(.rect(cornerRadius: 17))
+  }
+}
+struct OutputView: View {
+  @ObservedObject var studio = Studio.shared
+  let photo: Bool
+  @State private var token = UUID()
+  @Environment(\.scenePhase) var phase
+  func update() {
+    if previewVisible(phase) && studio.connected {
+      studio.watch(token, studio.selection, once: photo)
+    } else {
+      studio.watch(token, nil)
+    }
+  }
+  var body: some View {
+    VStack(spacing: 16) {
+      if studio.connected {
+        Monitor()
+        HStack {
+          Label(studio.selected?.name ?? "モデル", systemImage: "person.crop.circle")
+          Spacer()
+          if photo {
+            Button("撮り直す", systemImage: "camera") { update() }
+          } else {
+            Label("ライブ", systemImage: "circle.fill").foregroundStyle(.green)
+          }
+        }.font(.callout)
+      } else {
+        ContentUnavailableView(
+          "接続待ち", systemImage: "video.slash", description: Text("iPhoneとMacを接続してください。"))
+      }
+    }.padding().onAppear { update() }.onChange(of: phase) { _, _ in update() }.onChange(
+      of: studio.connected
+    ) { _, _ in update() }.onChange(of: studio.selection) { _, _ in update() }.onDisappear {
+      studio.watch(token, nil)
+    }
+  }
+}
+struct AdjustmentRow: View {
+  let label: String
+  @Binding var x: Float
+  let bounds: ClosedRange<Float>
+  init(_ label: String, _ x: Binding<Float>, _ bounds: ClosedRange<Float>) {
+    self.label = label
+    _x = x
+    self.bounds = bounds
+  }
+  var body: some View {
+    VStack(spacing: 4) {
+      HStack {
+        Text(label)
+        Spacer()
+        TextField(
+          label,
+          value: Binding(
+            get: { x }, set: { x = min(bounds.upperBound, max(bounds.lowerBound, $0)) }),
+          format: .number.precision(.fractionLength(0...3))
+        ).font(.body.monospacedDigit()).foregroundStyle(.blue).multilineTextAlignment(.trailing)
+          .textFieldStyle(.roundedBorder).frame(width: 85)
+      }
+      if bounds.upperBound > bounds.lowerBound {
+        Slider(value: $x, in: bounds) { Text(label) }
+        HStack {
+          Text(bounds.lowerBound.formatted())
+          Spacer()
+          Text(bounds.upperBound.formatted())
+        }.font(.caption).foregroundStyle(.secondary)
+      }
+    }.padding(.vertical, 4)
+  }
+}
+extension Parameter {
+  var initial: Adjustment { Adjustment(lo: low, hi: high, value: base) }
+}
+struct Editor: View {
+  @ObservedObject var studio = Studio.shared
+  @Environment(\.dismiss) var dismiss
+  @Environment(\.scenePhase) var phase
+  let channel: Channel?
+  let parameter: Parameter?
+  let start: Profile
+  let initial: Adjustment
+  let key: String
+  @State var value: Adjustment
+  @State private var before = false
+  @State private var token = UUID()
+  @State private var submitted: Profile?
+  init(face: Channel? = nil, param: Parameter? = nil, profile: Profile) {
+    channel = face
+    parameter = param
+    start = profile
+    let id = face?.id ?? param?.id ?? ""
+    key = id
+    let standard = face?.initial ?? param?.initial ?? Adjustment()
+    initial = standard
+    _value = State(
+      initialValue: (face != nil ? profile.face[id] : profile.params[profile.model]?[id])
+        ?? standard)
+  }
+  var valid: Bool { channel != nil ? value.lo < value.hi : value.fixed || value.lo <= value.hi }
+  var draft: Profile {
+    var p = start
+    p.set(key, value == initial ? nil : value, faceInput: channel != nil)
+    return p
+  }
+  var stale: Bool { studio.selection.revision != start.revision }
+  func refresh() {
+    guard previewVisible(phase), !stale, studio.connected else {
+      studio.watch(token, nil)
+      return
+    }
+    if valid || before { studio.watch(token, before ? start : draft) }
+  }
+  var preview: some View {
+    VStack(spacing: 8) {
+      if studio.connected && !stale {
+        Monitor(key: key)
+          .overlay(alignment: .topLeading) {
+            Button(before ? "調整中に戻る" : "適用前と比較") {
+              before.toggle()
+              refresh()
+            }.buttonStyle(.borderedProminent).controlSize(.small).padding(9)
+          }
+        Text(
+          before
+            ? "適用前を表示中"
+            : studio.parameters.contains(where: { $0.id == key })
+              ? "自分だけのプレビュー" : "このモデルに対応する項目はありません"
+        ).font(.caption).foregroundStyle(.secondary)
+      } else {
+        Label(stale ? "設定が更新されました。開き直してください" : "接続すると動きを確認できます", systemImage: "info.circle").font(
+          .callout
+        ).padding()
+      }
+    }
+  }
+  var form: some View {
+    Form {
+      if let c = channel {
+        Section {
+          if c.eye { Toggle("左右に同じ設定を使う", isOn: $value.both) }
+          if start.params[start.model]?[key]?.fixed == true {
+            Label("Live2D 側の固定値が優先されます", systemImage: "lock.fill").foregroundStyle(.secondary)
+          }
+          AdjustmentRow(c.eye ? "開きの感度" : "感度", $value.gain, 0...3)
+          if c.positive {
+            AdjustmentRow(c.eye ? "閉じたとみなす値" : "開き始め", $value.lo, 0...0.95)
+            AdjustmentRow(c.eye ? "全開とみなす値" : "最大入力", $value.hi, 0.05...1)
+          } else {
+            AdjustmentRow("中央の遊び", $value.dead, 0...0.5)
+          }
+          AdjustmentRow("中心の補正", $value.offset, -1...1)
+          Toggle("反転", isOn: $value.invert)
+          AdjustmentRow("追従の速さ", $value.response, 0.01...1)
+        } header: {
+          Text(c.group + " ・ モデル共通")
+        } footer: {
+          Text(key)
+        }
+      } else if let p = parameter {
+        Section {
+          Picker("動作", selection: $value.fixed) {
+            Text("連動").tag(false)
+            Text("固定値").tag(true)
+          }.pickerStyle(.segmented)
+          if value.fixed {
+            AdjustmentRow("固定値", $value.value, p.low...p.high)
+          } else {
+            Picker("入力", selection: $value.source) {
+              Text("モデル標準").tag("")
+              ForEach(Channel.all) { c in Text(c.group + " ・ " + c.name).tag(c.id) }
+              Text("呼吸").tag("ParamBreath")
+            }
+            Toggle("反転", isOn: $value.invert)
+            AdjustmentRow("感度", $value.gain, 0...3)
+            AdjustmentRow("オフセット", $value.offset, (p.low - p.high)...(p.high - p.low))
+            AdjustmentRow(
+              "滑らかさ", Binding(get: { 1 - value.response }, set: { value.response = 1 - $0 }),
+              0...0.99)
+            AdjustmentRow("最小値", $value.lo, p.low...p.high)
+            AdjustmentRow("最大値", $value.hi, p.low...p.high)
+          }
+        } header: {
+          Text(p.id + " ・ 初期値 " + p.base.formatted())
+        }
+      }
+      Button("初期値を試す") { value = initial }
+    }.formStyle(.grouped)
+  }
+  var actions: some View {
+    VStack {
+      if !valid { Text("入力範囲を確認してください").foregroundStyle(.red).font(.caption) }
+      Button {
+        let next = draft
+        submitted = next
+        studio.apply(next)
+      } label: {
+        Text("変更を適用").frame(maxWidth: .infinity)
+      }.buttonStyle(.borderedProminent).controlSize(.large).disabled(
+        !valid || stale || studio.pending || !canEdit)
+    }.padding(10)
+  }
+  var canEdit: Bool {
+    #if os(macOS)
+      studio.connected
+    #else
+      true
+    #endif
+  }
+  var body: some View {
+    GeometryReader { geo in
+      let wide = geo.size.width > geo.size.height
+      if wide {
+        HStack(spacing: 0) {
+          preview.padding(12).frame(width: geo.size.width * 0.47)
+          VStack(spacing: 0) {
+            form
+            actions
+          }
+        }
+      } else {
+        VStack(spacing: 0) {
+          preview.frame(maxHeight: min(geo.size.height * 0.38, 260)).padding(.horizontal, 12)
+          form
+          actions
+        }
+      }
+    }
+    .navigationTitle(channel?.name ?? parameter?.name ?? "調整")
+    .onAppear { refresh() }.onDisappear { studio.watch(token, nil) }
+    .onChange(of: value) { _, _ in
+      before = false
+      refresh()
+    }
+    .onChange(of: studio.connected) { _, _ in refresh() }
+    .onChange(of: phase) { _, _ in refresh() }
+    .onChange(of: studio.selection) { _, new in
+      if let submitted, submitted.face == new.face, submitted.params == new.params,
+        submitted.model == new.model
+      {
+        dismiss()
+      } else {
+        refresh()
+      }
+    }
+  }
+}
+struct FaceView: View {
+  @ObservedObject var studio = Studio.shared
+  var body: some View {
+    List {
+      ForEach(["目の開き", "視線", "口", "眉", "顔の向き", "体の追従"], id: \.self) { group in
+        Section(group) {
+          ForEach(Channel.all.filter { $0.group == group }) { c in
+            NavigationLink {
+              Editor(face: c, profile: studio.selection)
+            } label: {
+              HStack {
+                Text(c.name)
+                Spacer()
+                let v = studio.selection.face[c.id] ?? c.initial
+                if v.both { Image(systemName: "link") }
+                Text(v.gain.formatted(.number.precision(.fractionLength(2))) + "×").foregroundStyle(
+                  .secondary
+                ).monospacedDigit()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+struct ParameterList: View {
+  @ObservedObject var studio = Studio.shared
+  @State private var search = ""
+  @State private var group = ""
+  @State private var modified = false
+  @State private var confirm = false
+  var body: some View {
+    let params = studio.parameters
+    let groups = Array(Set(params.map(\.group))).sorted()
+    let map = studio.selection.params[studio.selection.model] ?? [:]
+    VStack {
+      HStack {
+        Picker("部位", selection: $group) {
+          Text("すべて").tag("")
+          ForEach(groups, id: \.self) { Text($0).tag($0) }
+        }.labelsHidden()
+        Spacer()
+        Toggle("変更のみ", isOn: $modified).toggleStyle(.button)
+      }.padding(.horizontal)
+      List {
+        ForEach(groups.filter { group.isEmpty || group == $0 }, id: \.self) { section in
+          let rows = params.filter {
+            $0.group == section && (!modified || map[$0.id] != nil)
+              && (search.isEmpty || ($0.name + $0.id).localizedCaseInsensitiveContains(search))
+          }
+          if !rows.isEmpty {
+            Section(section) {
+              ForEach(rows) { p in
+                NavigationLink {
+                  Editor(param: p, profile: studio.selection)
+                } label: {
+                  HStack {
+                    VStack(alignment: .leading) {
+                      Text(p.name)
+                      Text(p.id).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if map[p.id] != nil {
+                      Image(systemName: "slider.horizontal.3").foregroundStyle(.blue)
+                    } else {
+                      Text(p.base.formatted()).foregroundStyle(.secondary)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if !map.isEmpty { Button("このモデルの調整をリセット", role: .destructive) { confirm = true } }
+      }.searchable(text: $search, prompt: "名前・IDで検索")
+    }.confirmationDialog("このモデルの調整をリセットしますか？", isPresented: $confirm) {
+      Button("リセット", role: .destructive) {
+        var p = studio.selection
+        p.params[p.model] = nil
+        studio.apply(p)
+      }
+    }
+  }
+}
+struct ModelsView: View {
+  @ObservedObject var studio = Studio.shared
+  @State private var picking = false
+  @State private var choice: ModelFile?
+  var body: some View {
+    List {
+      Section("モデルライブラリ") {
+        ForEach(studio.models) { model in
+          let match = studio.peer.contains(model.id)
+          #if os(iOS)
+            let canChoose = match || (!studio.connected && model.bundled)
+          #else
+            let canChoose = match
+          #endif
+          let selected = studio.selection.model == model.id
+          Button {
+            choice = model
+          } label: {
+            HStack {
+              Image(systemName: selected ? "checkmark.circle.fill" : "person.crop.square").font(
+                .title2
+              ).foregroundStyle(selected ? Color.accentColor : .secondary)
+              VStack(alignment: .leading) {
+                Text(model.name)
+                Text(!studio.connected ? "接続待ち" : match ? "両端末で一致" : "相手側に同じモデルがありません").font(
+                  .caption
+                ).foregroundStyle(.secondary)
+              }
+              Spacer()
+            }
+          }.disabled(selected || !canChoose || studio.pending)
+        }
+      }
+      Section {
+        Button("モデルを追加", systemImage: "plus") { picking = true }.disabled(studio.importing)
+        if studio.importing { ProgressView() }
+      } footer: {
+        Text("model3.json と関連ファイルを含むフォルダまたは ZIP を両端末で登録してください。モデルデータは転送されません。")
+      }
+    }.fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .zip]) { result in
+      do { studio.install(try result.get()) } catch { studio.issue = error.localizedDescription }
+    }.confirmationDialog(
+      "配信モデルを切り替えますか？",
+      isPresented: Binding(get: { choice != nil }, set: { if !$0 { choice = nil } }),
+      presenting: choice
+    ) { m in
+      Button(m.name + " を使用") {
+        var p = studio.selection
+        p.model = m.id
+        studio.apply(p)
+      }
+    }
+  }
+}
+struct CommonPage: View {
+  let page: Page
+  @ViewBuilder var body: some View {
+    switch page {
+    case .face: FaceView()
+    case .parameters: ParameterList()
+    case .models: ModelsView()
+    case .live, .photo: OutputView(photo: page == .photo)
+    default: EmptyView()
+    }
+  }
+}
+struct ModelBadge: View {
+  let file: ModelFile?
+  @State private var portrait: CGImage?
+  var body: some View {
+    GeometryReader { g in
+      ZStack {
+        Circle().fill(.white.opacity(0.55))
+        if let portrait {
+          Image(decorative: portrait, scale: 1).resizable().scaledToFill().frame(
+            width: g.size.width, height: g.size.height
+          ).clipShape(Circle())
+        } else {
+          Image(systemName: "person.fill").font(.largeTitle).foregroundStyle(.blue)
+        }
+      }.overlay(Circle().stroke(.white, lineWidth: 3)).shadow(
+        color: .blue.opacity(0.15), radius: 14, y: 6)
+    }.aspectRatio(1, contentMode: .fit)
+      .task(id: file?.id) {
+        portrait = nil
+        guard let file else { return }
+        let result = await Task.detached(priority: .utility) { () -> CGImage? in
+          guard let a = try? Avatar(file), let b = try? Renderer(a).draw(a.base) else { return nil }
+          let image = CIImage(cvPixelBuffer: b)
+          return CIContext().createCGImage(
+            image, from: CGRect(x: 325, y: 0, width: 630, height: 630))
+        }.value
+        if !Task.isCancelled { portrait = result }
+      }
+  }
+}
+struct StudioAlert: ViewModifier {
+  @ObservedObject var studio = Studio.shared
+  func body(content: Content) -> some View {
+    content.alert(
+      "PuriCamera",
+      isPresented: Binding(get: { !studio.issue.isEmpty }, set: { if !$0 { studio.issue = "" } })
+    ) {
+      Button("OK") { studio.issue = "" }
+    } message: {
+      Text(studio.issue)
+    }
+  }
+}
+extension Mode {
+  var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "近接") }
+}

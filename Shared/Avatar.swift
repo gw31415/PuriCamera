@@ -7,9 +7,7 @@ struct Failure: LocalizedError {
   init(_ message: String) { self.message = message }
   var errorDescription: String? { message }
 }
-let width = 1280
-let height = 720
-func pixel() -> CVPixelBuffer? {
+func pixel(_ width: Int, _ height: Int) -> CVPixelBuffer? {
   var b: CVPixelBuffer?
   CVPixelBufferCreate(
     nil, width, height, kCVPixelFormatType_32BGRA,
@@ -32,31 +30,21 @@ final class Avatar {
   var base = [Float]()
   let count: Int
   var scale = SIMD4<Float>(1, 1, 0, 0)
-  init() throws {
-    let root = Bundle.main.bundleURL
-    #if os(macOS)
-      let folder = root.appendingPathComponent("Contents/Resources/Hiyori")
-    #else
-      let folder = root.appendingPathComponent("Hiyori")
-    #endif
-    let meta = try Data(contentsOf: folder.appendingPathComponent("hiyori_pro_t11.model3.json"))
-    struct Doc: Decodable {
-      struct Files: Decodable {
-        let Moc: String
-        let Textures: [String]
-      }
-      let FileReferences: Files
-    }
-    let f = try JSONDecoder().decode(Doc.self, from: meta).FileReferences
-    let data = try Data(contentsOf: folder.appendingPathComponent(f.Moc))
-    textures = f.Textures.map { folder.appendingPathComponent($0) }
-    var digest = SHA256()
-    digest.update(data: meta)
-    digest.update(data: data)
-    digest.update(
-      data: try Data(contentsOf: folder.appendingPathComponent("hiyori_pro_t11.physics3.json")))
-    for url in textures { digest.update(data: try Data(contentsOf: url)) }
-    fingerprint = Data(digest.finalize()).base64EncodedString()
+  let file: ModelFile
+  var parameters: [Parameter] {
+    ids.map { id, j in
+      let label = file.labels[id]
+      return Parameter(
+        id: id, name: label?.Name ?? id, group: file.labels[label?.GroupId ?? ""]?.Name ?? "その他",
+        low: csmGetParameterMinimumValues(model)[j], base: base[j],
+        high: csmGetParameterMaximumValues(model)[j])
+    }.sorted { ids[$0.id]! < ids[$1.id]! }
+  }
+  init(_ file: ModelFile) throws {
+    self.file = file
+    let data = file.moc
+    textures = file.textures
+    fingerprint = file.id
     moc = Arena(data.count)
     data.copyBytes(to: moc.bytes.assumingMemoryBound(to: UInt8.self), count: data.count)
     guard csmHasMocConsistency(moc.bytes, UInt32(data.count)) != 0,
@@ -70,11 +58,16 @@ final class Avatar {
     model = p
     count = Int(csmGetParameterCount(p))
     for i in 0..<count { ids[String(cString: csmGetParameterIds(p)[i]!)] = i }
+    guard count > 0, count <= 4096 else { throw Failure("モデルのパラメータ数が非対応です") }
     base = Array(UnsafeBufferPointer(start: csmGetParameterDefaultValues(p), count: count))
-    for i in 0..<Int(csmGetPartCount(p)) {
-      let id = String(cString: csmGetPartIds(p)[i]!)
-      if id == "PartArmB" || id == "PartSketch" || id == "PartBackground" { csmGetPartOpacities(p)[i] = 0 }
-      if id == "PartArmA" { csmGetPartOpacities(p)[i] = 1 }
+    if file.name.hasPrefix("桃瀬ひより") {
+      for i in 0..<Int(csmGetPartCount(p)) {
+        let id = String(cString: csmGetPartIds(p)[i]!)
+        if id == "PartArmB" || id == "PartSketch" || id == "PartBackground" {
+          csmGetPartOpacities(p)[i] = 0
+        }
+        if id == "PartArmA" { csmGetPartOpacities(p)[i] = 1 }
+      }
     }
     var canvas = csmVector2()
     var origin = csmVector2()
@@ -101,7 +94,10 @@ final class Renderer {
   var textures = [MTLTexture](), states = [MTLRenderPipelineState]()
   var cache: CVMetalTextureCache?
   let mask: MTLTexture
-  init(_ avatar: Avatar) throws {
+  private let width: Int, height: Int
+  init(_ avatar: Avatar, preview: Bool = false) throws {
+    width = preview ? 640 : 1280
+    height = preview ? 360 : 720
     self.avatar = avatar
     guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else {
       throw Failure("Metal が使えません")
@@ -136,7 +132,8 @@ final class Renderer {
   }
   func draw(_ values: [Float]) -> CVPixelBuffer? {
     let p = avatar.model
-    guard values.count == avatar.count, values.allSatisfy({ $0.isFinite }), let b = pixel(),
+    guard values.count == avatar.count, values.allSatisfy({ $0.isFinite }),
+      let b = pixel(width, height),
       let cache, let cb = queue.makeCommandBuffer()
     else { return nil }
     for i in values.indices { csmGetParameterValues(p)[i] = values[i] }
@@ -162,7 +159,7 @@ final class Renderer {
       let n = Int(csmGetDrawableVertexCounts(p)[i])
       let k = Int(csmGetDrawableIndexCounts(p)[i])
       let ti = Int(csmGetDrawableTextureIndices(p)[i])
-      guard let enc, n > 0, k > 0, textures.indices.contains(ti),
+      guard let enc, flags[i] & 3 != 3, n > 0, k > 0, textures.indices.contains(ti),
         let pos = csmGetDrawableVertexPositions(p)[i], let uv = csmGetDrawableVertexUvs(p)[i],
         let ix = csmGetDrawableIndices(p)[i], let vb = device.makeBuffer(bytes: pos, length: n * 8),
         let ub = device.makeBuffer(bytes: uv, length: n * 8),
