@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+xcodegen generate
+for scheme in Live2DPhone Live2DMac; do
+ dest='generic/platform=iOS'
+ if [[ $scheme == Live2DMac ]]; then dest='generic/platform=macOS'; fi
+ xcodebuild -quiet -project Live2DCamera.xcodeproj -scheme "$scheme" -destination "$dest" -derivedDataPath .build CODE_SIGNING_ALLOWED=NO build
+done

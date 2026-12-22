@@ -1,0 +1,85 @@
+name: Live2DCamera
+options:
+  deploymentTarget:
+    iOS: '17.4'
+    macOS: '14.4'
+settings:
+  SWIFT_VERSION: '5.0'
+  DEVELOPMENT_TEAM: P5X9736J6B
+  CODE_SIGN_STYLE: Automatic
+  MARKETING_VERSION: 1.0
+  CURRENT_PROJECT_VERSION: 1
+  ENABLE_USER_SCRIPT_SANDBOXING: YES
+  HEADER_SEARCH_PATHS: $(SRCROOT)/Core
+  GCC_PREPROCESSOR_DEFINITIONS: $(inherited) PSM_COMPAT_VERSION=0x05010000L
+targetTemplates:
+  client:
+    sources:
+      - Shared
+      - Core
+      - path: Hiyori
+        type: folder
+        buildPhase: resources
+    settings:
+      SWIFT_OBJC_BRIDGING_HEADER: Shared/Imports.h
+      OTHER_SWIFT_FLAGS: $(inherited) -Xcc -DPSM_COMPAT_VERSION=0x05010000L
+targets:
+  Live2DPhone:
+    templates: [client]
+    type: application
+    platform: iOS
+    sources: [Phone]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.amas.Live2DPhone
+      TARGETED_DEVICE_FAMILY: 1
+    info:
+      path: Phone/Info.plist
+      properties:
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: 顔の動きを端末内で解析し、アバターに反映します。
+        NSLocalNetworkUsageDescription: ペアリングしたMacに表情またはアバター映像を送ります。
+        NSBonjourServices: [_l2dcam._tcp]
+  Live2DMac:
+    templates: [client]
+    type: application
+    platform: macOS
+    sources: [Host, IPC]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.amas.Live2DMac
+    dependencies:
+      - target: dev.amas.Live2DMac.Camera
+        embed: true
+    info:
+      path: Host/Info.plist
+      properties:
+        LSUIElement: true
+        NSCameraUsageDescription: 仮想カメラへの出力を管理します。
+        NSSystemExtensionUsageDescription: 会議アプリにLive2D映像を提供します。
+        NSLocalNetworkUsageDescription: iPhoneからアバター映像を受信します。
+        NSBonjourServices: [_l2dcam._tcp]
+    entitlements:
+      path: Host/Host.entitlements
+      properties:
+        com.apple.developer.system-extension.install: true
+        com.apple.security.application-groups: [P5X9736J6B.dev.amas.Live2DCamera]
+  dev.amas.Live2DMac.Camera:
+    type: system-extension
+    platform: macOS
+    sources: [Camera, IPC]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.amas.Live2DMac.Camera
+      PRODUCT_NAME: dev.amas.Live2DMac.Camera
+      SKIP_INSTALL: YES
+    info:
+      path: Camera/Info.plist
+      properties:
+        CFBundlePackageType: SYSX
+        NSSystemExtensionUsageDescription: Live2D Camera
+        CMIOExtension:
+          CMIOExtensionMachServiceName: P5X9736J6B.dev.amas.Live2DCamera
+    entitlements:
+      path: Camera/Camera.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups: [P5X9736J6B.dev.amas.Live2DCamera]

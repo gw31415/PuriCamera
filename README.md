@@ -1,0 +1,27 @@
+# Live2D Camera
+
+個人開発用。TrueDepth対応iPhoneのARKit顔追跡から、MacのCore Media I/Oカメラへ720p/30fpsのアバター映像を送る。実写・マイク音声は転送しない。Macのアプリはメニューバーに常駐する。
+
+## ビルド
+
+Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMetalツールチェーンを想定。Gitにはモデルを含めない。手元のプロジェクトには配置済み。新規取得時は[桃瀬ひより](https://www.live2d.com/learn/sample/momose-hiyori/)の利用条件に同意した上で Scripts/model --accepted-terms を実行する。モデルの改変・再配布を避け、公開・配信前に用途を確認する。
+
+- Scripts/build で署名なしビルド。
+- Scripts/signed-build で開発署名付きビルド。必要時のみ -allowProvisioningUpdates を渡す。別チームならproject.ymlのTeam、App Group、Bundle IDとCamera/main.swiftの署名要件、Host/CameraOut.swiftの拡張IDを合わせる。
+- Xcodeで開く場合は xcodegen generate 後に Live2DCamera.xcodeproj を開く。ビルドスクリプトはテスト、インストール、起動を行わない。
+- USB利用にはHomebrew版libusbmuxdに含まれる /opt/homebrew/bin/iproxy を使う。
+
+## 後日の実機確認手順（未実施）
+
+1. Live2DPhoneを実機にインストール。Live2DMac.appをApplicationsに配置して起動し、メニューからカメラ拡張を有効化する。システム設定で許可する。署名とTeamの一致が必要。
+2. iPhoneで追跡を開始。正面を向き、必要に応じて正面を再設定する。iPhoneのコードをMacへ入力する。コードは共有秘密なので第三者に渡さない。コード再発行後は新しいコードで追跡を開始し、Macにも入力し直す。
+3. Macで接続し会議アプリからLive2D Cameraを選ぶ。USBはデータ対応ケーブルと信頼済みMacを使う。複数の端末がある場合は接続前にUDIDを指定する。近接はWi-Fi LANまたはピア間Wi-Fiを許容する。
+4. Mac描画・近接から順にiPhone描画・近接、iPhone描画・USB、Mac描画・USBへ変更し、逆順も確認する。アプリでの再選択、映像の向き、マスク、口・左右の目、揺れ、暗転、切替時間を記録する。
+5. カメラ利用者0、複数利用者、切替中の抜線、端末ロック、追跡喪失、Macアプリ終了を確認する。高負荷時は両方式のCPU、GPU、発熱、遅延を比較する。メニューの往復時間は通信の指標で、撮影から表示までの遅延は別に測る。
+
+## 実装上の選択と制約
+
+- Swift + [Purism Core](https://github.com/SakuraMotion/PurismCore) 1069334965522df5d0b791e97f01e26b19c45456 のC実装（MIT、Core/LICENSE、v5 ABI）。公式SDKは不要。両OSともMetal。ひよりPro通常版固定、姿勢とphysics3の角度出力に合わせた独自の揺れ計算。一般モデルの任意インポート、公式物理演算との完全一致は対象外。
+- iPhoneが最終パラメータを決定する。描画をMacにするとパラメータだけを転送し、iPhoneにするとVideoToolboxのH.264を転送する。フレームを独立して捨てられるよう毎フレームIDR、目標8Mbps。JSONのBase64分も帯域を消費する。
+- 設計書の相互証明書方式をKeychainに保存するランダム128ビット鍵のTLS-PSKに変更。経路ごとに制御とデータを同じ長さ付きTCP接続で運ぶ。輻輳時の制御遅延は要実測。切替は新旧接続を並行稼働し、拡張が返す受理PTSとiPhoneのAckで確定する。永続的なSQLite台帳は使わず、接続UUID、拡張の世代、ホスト時刻と短い保持期限で古い画像を除く。両経路切断後は再接続操作が必要。
+- 署名済みMacアプリからのCMIO sinkに限定し、sourceは固定UUIDで出力する。ヘルパーのUSB互換性、CMIOクライアントの署名照合、拡張登録、TLS接続、映像品質、負荷と切替時間は実機確認まで未確定。

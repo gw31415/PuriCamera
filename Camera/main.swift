@@ -1,0 +1,189 @@
+import CoreMediaIO
+import Foundation
+import Security
+
+let serial = DispatchQueue(label: "dev.amas.camera.output", qos: .userInteractive)
+final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDeviceSource {
+  lazy var provider = CMIOExtensionProvider(source: self, clientQueue: serial)
+  lazy var device = CMIOExtensionDevice(
+    localizedName: "Live2D Camera", deviceID: cameraID, legacyDeviceID: nil, source: self)
+  let input = Stream(true), output = Stream(false)
+  var latest: CVPixelBuffer?
+  var stamp = CMTime.invalid
+  var pending = false
+  let timer = DispatchSource.makeTimerSource(queue: serial)
+  var slate: CVPixelBuffer?
+  func setup() throws {
+    input.owner = self
+    output.owner = self
+    try device.addStream(output.stream)
+    try device.addStream(input.stream)
+    try provider.addDevice(device)
+    CVPixelBufferCreate(
+      nil, 1280, 720, kCVPixelFormatType_32BGRA,
+      [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary] as CFDictionary, &slate)
+    if let slate {
+      CVPixelBufferLockBaseAddress(slate, [])
+      CVPixelBufferGetBaseAddress(slate)?.assumingMemoryBound(to: UInt32.self).initialize(
+        repeating: 0xff17_2435, count: CVPixelBufferGetBytesPerRow(slate) * 720 / 4)
+      CVPixelBufferUnlockBaseAddress(slate, [])
+    }
+    timer.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
+    timer.setEventHandler { [weak self] in self?.tick() }
+    timer.resume()
+  }
+  func tick() {
+    let t = hostClock()
+    if input.users > 0, let client = input.client, !pending {
+      pending = true
+      let epoch = input.epoch
+      input.stream.consumeSampleBuffer(from: client) { [weak self] b, n, _, _, _ in
+        serial.async {
+          guard let self, self.input.epoch == epoch else { return }
+          self.pending = false
+          guard let b else { return }
+          let pts = b.presentationTimeStamp
+          let now = hostClock()
+          self.input.stream.notifyScheduledOutputChanged(
+            CMIOExtensionScheduledOutput(
+              sequenceNumber: n, hostTimeInNanoseconds: UInt64(now.seconds * 1e9)))
+          guard let im = b.imageBuffer, CVPixelBufferGetWidth(im) == 1280,
+            CVPixelBufferGetHeight(im) == 720,
+            CVPixelBufferGetPixelFormatType(im) == kCVPixelFormatType_32BGRA, pts.isNumeric,
+            pts <= now, (now - pts).seconds < 0.25, !self.stamp.isValid || pts > self.stamp
+          else { return }
+          self.latest = im
+          self.stamp = pts
+          self.input.stream.notifyPropertiesChanged([
+            receipt: CMIOExtensionPropertyState(value: self.input.ack)
+          ])
+        }
+      }
+    }
+    if stamp.isValid, (t - stamp).seconds > 0.25 { latest = nil }
+    guard output.users > 0, let image = latest ?? slate, let frame = sample(image, t) else {
+      return
+    }
+    output.stream.send(frame, discontinuity: [], hostTimeInNanoseconds: UInt64(t.seconds * 1e9))
+  }
+  var availableProperties: Set<CMIOExtensionProperty> {
+    [.providerManufacturer, .deviceModel, .deviceTransportType]
+  }
+  func providerProperties(forProperties properties: Set<CMIOExtensionProperty>) throws
+    -> CMIOExtensionProviderProperties
+  {
+    let p = CMIOExtensionProviderProperties(dictionary: [:])
+    p.manufacturer = "Ama"
+    return p
+  }
+  func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws
+    -> CMIOExtensionDeviceProperties
+  {
+    let p = CMIOExtensionDeviceProperties(dictionary: [:])
+    p.model = "Live2D Camera"
+    p.transportType = 0x7669_7274
+    return p
+  }
+  func setProviderProperties(_ properties: CMIOExtensionProviderProperties) throws {}
+  func setDeviceProperties(_ properties: CMIOExtensionDeviceProperties) throws {}
+  func connect(to client: CMIOExtensionClient) throws {}
+  func disconnect(from client: CMIOExtensionClient) {
+    if input.client?.clientID == client.clientID { input.reset() }
+  }
+}
+final class Stream: NSObject, CMIOExtensionStreamSource {
+  weak var owner: Provider?
+  let sink: Bool
+  var users = 0, epoch = 0
+  var client: CMIOExtensionClient?
+  init(_ sink: Bool) { self.sink = sink }
+  lazy var stream = CMIOExtensionStream(
+    localizedName: sink ? "Avatar Input" : "Live2D Camera",
+    streamID: UUID(
+      uuidString: sink
+        ? "DC21052B-11F9-4B85-B458-9E6CA6C54D10" : "DC21052B-11F9-4B85-B458-9E6CA6C54D11")!,
+    direction: sink ? .sink : .source, clockType: .hostTime, source: self)
+  var formats: [CMIOExtensionStreamFormat] {
+    var f: CMVideoFormatDescription?
+    CMVideoFormatDescriptionCreate(
+      allocator: nil, codecType: kCVPixelFormatType_32BGRA, width: 1280, height: 720,
+      extensions: nil, formatDescriptionOut: &f)
+    return [
+      CMIOExtensionStreamFormat(
+        formatDescription: f!, maxFrameDuration: duration, minFrameDuration: duration,
+        validFrameDurations: nil)
+    ]
+  }
+  var ack: NSString {
+    String(Int64(((owner?.stamp.isNumeric == true ? owner!.stamp.seconds : 0) * 1e6).rounded()))
+      as NSString
+  }
+  var availableProperties: Set<CMIOExtensionProperty> {
+    sink
+      ? [
+        .streamActiveFormatIndex, .streamFrameDuration, .streamSinkBufferQueueSize,
+        .streamSinkBuffersRequiredForStartup, receipt, demand,
+      ] : [.streamActiveFormatIndex, .streamFrameDuration]
+  }
+  func streamProperties(forProperties properties: Set<CMIOExtensionProperty>) throws
+    -> CMIOExtensionStreamProperties
+  {
+    let p = CMIOExtensionStreamProperties(dictionary: [:])
+    p.activeFormatIndex = 0
+    p.frameDuration = duration
+    if sink {
+      p.sinkBufferQueueSize = 2
+      p.sinkBuffersRequiredForStartup = 1
+      p.setPropertyState(CMIOExtensionPropertyState(value: ack), forProperty: receipt)
+      p.setPropertyState(
+        CMIOExtensionPropertyState(value: String(owner?.output.users ?? 0) as NSString),
+        forProperty: demand)
+    }
+    return p
+  }
+  func setStreamProperties(_ properties: CMIOExtensionStreamProperties) throws {}
+  func authorizedToStartStream(for c: CMIOExtensionClient) -> Bool {
+    if !sink { return true }
+    guard client == nil || client?.clientID == c.clientID, c.signingID == "dev.amas.Live2DMac"
+    else { return false }
+    var code: SecCode?
+    var req: SecRequirement?
+    let rule =
+      "anchor apple generic and identifier \"dev.amas.Live2DMac\" and certificate leaf[subject.OU] = \"P5X9736J6B\""
+    guard
+      SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: c.pid] as CFDictionary, [], &code)
+        == 0, let code, SecRequirementCreateWithString(rule as CFString, [], &req) == 0, let req,
+      SecCodeCheckValidity(code, [], req) == 0
+    else { return false }
+    client = c
+    return true
+  }
+  func changed() {
+    if !sink {
+      owner?.input.stream.notifyPropertiesChanged([
+        demand: CMIOExtensionPropertyState(value: String(users) as NSString)
+      ])
+    }
+  }
+  func startStream() throws {
+    users += 1
+    changed()
+  }
+  func stopStream() throws {
+    users = max(0, users - 1)
+    changed()
+    if sink && users == 0 { reset() }
+  }
+  func reset() {
+    users = 0
+    client = nil
+    epoch += 1
+    owner?.latest = nil
+    owner?.stamp = .invalid
+    owner?.pending = false
+  }
+}
+let source = Provider()
+try source.setup()
+CMIOExtensionProvider.startService(provider: source.provider)
+dispatchMain()

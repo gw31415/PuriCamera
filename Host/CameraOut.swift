@@ -1,0 +1,92 @@
+import CoreMediaIO
+import Foundation
+import SystemExtensions
+
+final class Activation: NSObject, OSSystemExtensionRequestDelegate {
+  var note: (String) -> Void = { _ in }
+  func install() {
+    let r = OSSystemExtensionRequest.activationRequest(
+      forExtensionWithIdentifier: "dev.amas.Live2DMac.Camera", queue: .main)
+    r.delegate = self
+    OSSystemExtensionManager.shared.submitRequest(r)
+  }
+  func request(
+    _ request: OSSystemExtensionRequest,
+    actionForReplacingExtension existing: OSSystemExtensionProperties,
+    withExtension ext: OSSystemExtensionProperties
+  ) -> OSSystemExtensionRequest.ReplacementAction { .replace }
+  func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+    note("システム設定でカメラ拡張を許可してください")
+  }
+  func request(
+    _ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result
+  ) { note(result == .completed ? "拡張を有効化しました" : "再起動が必要です") }
+  func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+    note(error.localizedDescription)
+  }
+}
+final class CameraOut {
+  var device: UInt32 = 0, stream: UInt32 = 0
+  var queue: CMSimpleQueue?
+  func address(_ key: UInt32) -> CMIOObjectPropertyAddress {
+    .init(mSelector: key, mScope: UInt32(kCMIOObjectPropertyScopeGlobal), mElement: 0)
+  }
+  func ids(_ id: UInt32, _ key: UInt32) -> [UInt32] {
+    var a = address(key)
+    var size: UInt32 = 0
+    guard CMIOObjectGetPropertyDataSize(id, &a, 0, nil, &size) == 0, size > 0 else { return [] }
+    var v = [UInt32](repeating: 0, count: Int(size) / 4)
+    var used: UInt32 = 0
+    guard CMIOObjectGetPropertyData(id, &a, 0, nil, size, &used, &v) == 0 else { return [] }
+    return v
+  }
+  func text(_ id: UInt32, _ key: UInt32) -> String? {
+    var a = address(key)
+    var s: Unmanaged<CFString>?
+    var used: UInt32 = 0
+    guard
+      CMIOObjectGetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout.size(ofValue: s)), &used, &s)
+        == 0
+    else { return nil }
+    return s?.takeRetainedValue() as String?
+  }
+  func start() throws {
+    if queue != nil { return }
+    for d in ids(UInt32(kCMIOObjectSystemObject), UInt32(kCMIOHardwarePropertyDevices)) {
+      guard
+        text(d, UInt32(kCMIODevicePropertyDeviceUID))?.lowercased()
+          == cameraID.uuidString.lowercased()
+      else { continue }
+      for s in ids(d, UInt32(kCMIODevicePropertyStreams)) {
+        guard ids(s, UInt32(kCMIOStreamPropertyDirection)).first == 0 else { continue }
+        var q: Unmanaged<CMSimpleQueue>?
+        guard CMIOStreamCopyBufferQueue(s, { _, _, _ in }, nil, &q) == 0, let q else { continue }
+        let target = q.takeRetainedValue()
+        guard CMIODeviceStartStream(d, s) == 0 else { continue }
+        device = d
+        stream = s
+        queue = target
+        return
+      }
+    }
+    throw Failure("Live2D Cameraの入力を開けません。拡張の許可と署名を確認してください")
+  }
+  func send(_ image: CVPixelBuffer) -> Int64? {
+    guard let queue, CMSimpleQueueGetCount(queue) == 0 else { return nil }
+    let t = hostClock()
+    guard let s = sample(image, t) else { return nil }
+    let ptr = Unmanaged.passRetained(s)
+    guard CMSimpleQueueEnqueue(queue, element: ptr.toOpaque()) == 0 else {
+      ptr.release()
+      return nil
+    }
+    return Int64((t.seconds * 1e6).rounded())
+  }
+  var idle: Bool { text(stream, 0x6c32_646d) == "0" }
+  var ack: Int64 { Int64(text(stream, 0x6c32_6f6b) ?? "") ?? 0 }
+  func stop() {
+    if queue != nil { CMIODeviceStopStream(device, stream) }
+    queue = nil
+  }
+  deinit { stop() }
+}
