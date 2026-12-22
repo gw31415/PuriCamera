@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-private func previewVisible(_ phase: ScenePhase) -> Bool {
+func previewVisible(_ phase: ScenePhase) -> Bool {
   #if os(macOS)
     return phase != .background
   #else
@@ -12,6 +12,8 @@ private func previewVisible(_ phase: ScenePhase) -> Bool {
 enum Page: String, CaseIterable, Identifiable, Hashable {
   case face = "顔入力"
   case parameters = "Live2D"
+  case expression = "表情"
+  case audio = "音声"
   case models = "モデル"
   case pair = "ペアリング"
   case settings = "設定"
@@ -20,6 +22,8 @@ enum Page: String, CaseIterable, Identifiable, Hashable {
     switch self {
     case .face: return "faceid"
     case .parameters: return "slider.horizontal.3"
+    case .expression: return "face.smiling"
+    case .audio: return "mic"
     case .models: return "square.3.layers.3d"
     case .pair: return "link"
     case .settings: return "gearshape"
@@ -285,6 +289,7 @@ struct AdjustmentRow: View {
   let label: String
   @Binding var x: Float
   let bounds: ClosedRange<Float>
+  @ScaledMetric(relativeTo: .body) private var fieldWidth: CGFloat = 85
   init(_ label: String, _ x: Binding<Float>, _ bounds: ClosedRange<Float>) {
     self.label = label
     _x = x
@@ -301,7 +306,7 @@ struct AdjustmentRow: View {
             get: { x }, set: { x = min(bounds.upperBound, max(bounds.lowerBound, $0)) }),
           format: .number.precision(.fractionLength(0...3))
         ).font(.body.monospacedDigit()).foregroundStyle(.blue).multilineTextAlignment(.trailing)
-          .textFieldStyle(.roundedBorder).frame(width: 85)
+          .textFieldStyle(.roundedBorder).frame(width: fieldWidth)
       }
       if bounds.upperBound > bounds.lowerBound {
         Slider(value: $x, in: bounds) { Text(label) }
@@ -323,7 +328,9 @@ struct Editor: View {
   @Environment(\.scenePhase) var phase
   let channel: Channel?
   let parameter: Parameter?
-  let start: Profile
+  @State private var start: Profile
+  /// This item's value in `start`, to tell an edit from an untouched draft.
+  @State private var original: Adjustment
   let initial: Adjustment
   let key: String
   @State var value: Adjustment
@@ -333,19 +340,43 @@ struct Editor: View {
   init(face: Channel? = nil, param: Parameter? = nil, profile: Profile) {
     channel = face
     parameter = param
-    start = profile
+    _start = State(initialValue: profile)
     let id = face?.id ?? param?.id ?? ""
     key = id
     let standard = face?.initial ?? param?.initial ?? Adjustment()
     initial = standard
-    _value = State(
-      initialValue: (face != nil ? profile.face[id] : profile.params[profile.model]?[id])
-        ?? standard)
+    let current =
+      (face != nil ? profile.face[id] : profile.params[profile.model]?[id]) ?? standard
+    _value = State(initialValue: current)
+    _original = State(initialValue: current)
+  }
+  private var latest: Adjustment {
+    (channel != nil ? studio.selection.face[key] : studio.selection.params[start.model]?[key])
+      ?? initial
+  }
+  private func summary(_ a: Adjustment) -> String {
+    let n = { (x: Float) in x.formatted(.number.precision(.fractionLength(0...3))) }
+    if a.fixed { return "固定値 " + n(a.value) }
+    var parts = [
+      "感度 " + n(a.gain), "補正 " + n(a.offset), "範囲 " + n(a.lo) + "〜" + n(a.hi),
+      "反応 " + n(a.response),
+    ]
+    if a.dead != 0 { parts.append("遊び " + n(a.dead)) }
+    if a.invert { parts.append("反転") }
+    if a.both { parts.append("左右連動") }
+    if !a.source.isEmpty { parts.append("入力 " + a.source) }
+    return parts.joined(separator: " ・ ")
+  }
+  private func rebase() {
+    let next = latest
+    if value == original { value = next }
+    original = next
+    start = studio.selection
   }
   var valid: Bool { channel != nil ? value.lo < value.hi : value.fixed || value.lo <= value.hi }
   var draft: Profile {
     var p = start
-    p.set(key, value == initial ? nil : value, faceInput: channel != nil)
+    if value != original { p.set(key, value == initial ? nil : value, faceInput: channel != nil) }
     return p
   }
   var stale: Bool { studio.selection.revision != start.revision }
@@ -388,7 +419,7 @@ struct Editor: View {
               ? "自分だけのプレビュー" : "このモデルに対応する項目はありません"
         ).font(.caption).foregroundStyle(.secondary)
       } else {
-        Label(stale ? "設定が更新されました。開き直してください" : "接続すると動きを確認できます", systemImage: "info.circle").font(
+        Label(stale ? "設定が更新されました。下書きは残っています" : "接続すると動きを確認できます", systemImage: "info.circle").font(
           .callout
         ).padding()
       }
@@ -396,6 +427,17 @@ struct Editor: View {
   }
   var form: some View {
     Form {
+      if stale {
+        let otherModel = parameter != nil && studio.selection.model != start.model
+        Section("設定の競合") {
+          LabeledContent("最新", value: summary(latest))
+          LabeledContent("下書き", value: summary(value == original ? latest : value))
+          if otherModel {
+            Text("配信モデルが切り替わりました。元のモデルに戻すと再適用できます。")
+          }
+          Button("最新の設定に下書きを重ねる") { rebase() }.disabled(otherModel)
+        }
+      }
       if let c = channel {
         Section {
           if c.eye { Toggle("左右に同じ設定を使う", isOn: $value.both) }
@@ -517,8 +559,8 @@ struct Editor: View {
     .onChange(of: studio.connected) { _, _ in refresh() }
     .onChange(of: phase) { _, _ in refresh() }
     .onChange(of: studio.selection) { _, new in
-      if let submitted, submitted.face == new.face, submitted.params == new.params,
-        submitted.model == new.model
+      if let submitted, new.revision != start.revision, submitted.face == new.face,
+        submitted.params == new.params, submitted.model == new.model
       {
         dismiss()
       } else {
@@ -652,6 +694,9 @@ struct ModelsView: View {
   @State private var manual: ModelFile?
   var body: some View {
     List {
+      if !studio.compatibility.isEmpty {
+        Section { Label(studio.compatibility, systemImage: "exclamationmark.triangle") }
+      }
       Section {
         #if os(macOS)
           Toggle("iPhoneに自動同期", isOn: $syncModels)
@@ -681,11 +726,15 @@ struct ModelsView: View {
             let canChoose = match
           #endif
           let selected = studio.selection.model == model.id
+          let mismatch =
+            match && studio.peerManifests[model.id].map { $0 != model.manifest } == true
           #if os(macOS)
-            let transferable = studio.connected && !match && !model.bundled && studio.syncID == nil
+            let syncable = studio.connected && !model.bundled && studio.syncID == nil
           #else
-            let transferable = false
+            let syncable = false
           #endif
+          // Tapping a missing model offers the transfer; a present one is selected.
+          let transferable = syncable && !match
           Button {
             if transferable { manual = model } else { choice = model }
           } label: {
@@ -698,7 +747,9 @@ struct ModelsView: View {
                 Text(
                   !studio.connected
                     ? "接続待ち"
-                    : match
+                    : mismatch
+                      ? "付属ファイルが不一致"
+                      : match
                       ? "両端末で一致"
                       : studio.syncID == model.id
                         ? "同期中" : transferable ? "iPhoneに転送…" : "相手側にありません"
@@ -707,8 +758,17 @@ struct ModelsView: View {
                 ).foregroundStyle(.secondary)
               }
               Spacer()
+              if selected { Text("使用中").font(.caption).foregroundStyle(.secondary) }
             }.modifier(DetailRow())
           }.disabled(!transferable && (selected || !canChoose || studio.pending))
+          if mismatch && syncable {
+            Button("付属ファイルを同期", systemImage: "arrow.triangle.2.circlepath") { manual = model }
+          }
+          if !model.actionIssues.isEmpty {
+            DisclosureGroup("表情・モーションの注意（\(model.actionIssues.count)件）") {
+              ForEach(model.actionIssues, id: \.self) { Text($0).font(.caption) }
+            }
+          }
         }
       }
       Section {
@@ -744,6 +804,8 @@ struct CommonPage: View {
     switch page {
     case .face: FaceView()
     case .parameters: ParameterList()
+    case .expression: ExpressionPage()
+    case .audio: MicrophoneSettings()
     case .models: ModelsView()
     default: EmptyView()
     }

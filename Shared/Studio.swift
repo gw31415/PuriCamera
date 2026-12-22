@@ -5,15 +5,21 @@ import SwiftUI
 struct Catalog: Codable {
   var profile: Profile
   var ids: [String]
+  var manifests: [String: String]?
 }
 struct Change: Codable {
   let base: UUID
   let next: Profile
+  /// Model the edit was made against. v0.1 sends none.
+  var model: String?
+}
+extension Capabilities {
+  static let local = Capabilities(channels: ExpressionChannel.all.map(\.id))
 }
 final class Studio: ObservableObject {
   static let shared = Studio()
   // All mutable transport state is confined to work.
-  var files = ModelFile.scan()
+  var files: [ModelFile]
   var current: Profile
   var transfer: ModelTransfer?
   var failedModels = Set<String>()
@@ -21,6 +27,16 @@ final class Studio: ObservableObject {
   @Published var syncID: String?
   @Published var syncProgress = 0.0
   var remoteIDs = [String]()
+  var remoteManifests = [String: String]()
+  @Published var peerManifests = [String: String]()
+  @Published var compatibility: String = ""
+  private(set) var negotiated: Capabilities?
+  private var session: UUID?
+  private var order = InputOrder()
+  private let legacySource = UUID()
+  private var legacySequence: UInt64 = 0
+  var allowsAudio: Bool { send == nil || (negotiated?.audio ?? 0) > 0 }
+  private var peerAudio: Bool { send != nil && (negotiated?.audio ?? 0) > 0 }
   var send: ((Packet) -> Void)?
   var demand: ((Bool) -> Void)?
   var changed: ((PoseEngine) -> Void)?
@@ -56,13 +72,11 @@ final class Studio: ObservableObject {
   @Published var issue = ""
   @Published var importing = false
   @Published var pending = false
-  private init() {
-    current =
-      UserDefaults.standard.data(forKey: "profile.v1").flatMap {
-        try? JSONDecoder().decode(Profile.self, from: $0)
-      } ?? Profile()
+  init(files: [ModelFile] = ModelFile.scan(), current: Profile = ProfileStore.load(.standard)) {
+    self.files = files
+    self.current = current
     if !files.contains(where: { $0.id == current.model && (try? PoseEngine($0)) != nil }) {
-      current.model = files.first?.id ?? ""
+      self.current.model = files.first?.id ?? ""
     }
     publish()
   }
@@ -93,7 +107,17 @@ final class Studio: ObservableObject {
     let ids = remoteIDs
     let linked = send != nil
     let rows = file.flatMap { try? Avatar($0).parameters } ?? []
+    let manifests = remoteManifests
+    let note =
+      !linked
+      ? ""
+      : negotiated == nil
+        ? "互換モード（旧バージョン）: 追加の表情・音声設定は保持されます"
+        : negotiated?.audio == 0 ? "互換モード: 顔入力のみ" : ""
+    preview.refresh(collection)
     DispatchQueue.main.async {
+      self.peerManifests = manifests
+      self.compatibility = note
       self.models = collection
       self.selection = snapshot
       self.peer = ids
@@ -106,14 +130,24 @@ final class Studio: ObservableObject {
     }
   }
   private var watchMode: UInt64 { localWatching ? 1 : 0 }
-  func attach(_ output: ((Packet) -> Void)?) {
+  func attach(
+    _ output: ((Packet) -> Void)?, session: UUID? = nil, peer: Capabilities? = nil
+  ) {
     DispatchQueue.main.async { self.centerStatus(0) }
     resetTransfer()
     failedModels.removeAll()
     catalogReady = false
     send = output
+    self.session = output == nil ? nil : session
+    negotiated = output == nil ? nil : Capabilities.local.negotiate(peer)
     remoteWatching = false
     remoteIDs = []
+    remoteManifests = [:]
+    if peerAudio, let session {
+      Microphone.shared.attach(session: session, send: output)
+    } else {
+      Microphone.shared.attach(session: nil, send: nil)
+    }
     if output != nil { announce() }
     #if os(macOS)
       if localWatching { send?(Packet(kind: "watch", id: watchID, seq: watchMode)) }
@@ -121,7 +155,10 @@ final class Studio: ObservableObject {
     publish()
   }
   func announce() {
-    if let bytes = try? JSONEncoder().encode(Catalog(profile: current, ids: files.map(\.id))) {
+    let manifests = Dictionary(
+      files.map { ($0.id, $0.manifest) }, uniquingKeysWith: { a, _ in a })
+    let catalog = Catalog(profile: current, ids: files.map(\.id), manifests: manifests)
+    if let bytes = try? JSONEncoder().encode(catalog) {
       send?(Packet(kind: "studio", image: bytes))
     }
   }
@@ -136,11 +173,15 @@ final class Studio: ObservableObject {
       guard let bytes = p.image, let other = try? JSONDecoder().decode(Catalog.self, from: bytes)
       else { return }
       remoteIDs = other.ids
+      remoteManifests = other.manifests ?? [:]
       catalogReady = true
       syncMissing()
       #if os(macOS)
         if files.contains(where: { $0.id == other.profile.model }) {
-          adopt(other.profile)
+          var incoming = other.profile
+          // An older iPhone cannot describe v2. Keep what this Mac already stored.
+          if incoming.v2 == nil { incoming.v2 = current.v2 }
+          adopt(incoming)
         } else {
           report("iPhoneと同じモデルを登録してください")
         }
@@ -150,13 +191,16 @@ final class Studio: ObservableObject {
       #if os(iOS)
         guard let bytes = p.image, let change = try? JSONDecoder().decode(Change.self, from: bytes),
           change.base == current.revision, files.contains(where: { $0.id == change.next.model }),
-          remoteIDs.contains(change.next.model)
+          remoteIDs.contains(change.next.model),
+          negotiated == nil || change.model == current.model,
+          let next = negotiated == nil || change.next.v2 == nil
+            ? ProfileStore.merge(current, legacy: change.next) : change.next
         else {
           send?(Packet(kind: "rejected"))
           announce()
           return
         }
-        if !adopt(change.next) { send?(Packet(kind: "rejected")) }
+        if !adopt(next) { send?(Packet(kind: "rejected")) }
         publish()
         announce()
       #endif
@@ -170,18 +214,45 @@ final class Studio: ObservableObject {
     case "sample":
       #if os(macOS)
         guard p.id == watchID, localWatching else { return }
-        if p.values.isEmpty {
-          preview.draw([:])
-          return
-        }
-        guard p.values.count == Channel.all.count else { return }
-        let latest = Dictionary(uniqueKeysWithValues: zip(Channel.all.map(\.id), p.values))
-        preview.draw(latest)
+        if let input = input(from: p) { preview.draw(input) }
       #endif
     default: break
     }
   }
-  @discardableResult func adopt(_ p: Profile) -> Bool {
+  /// A preview sample as common input, or nil when it is stale or malformed.
+  private func input(from p: Packet) -> InputFrame? {
+    if let negotiated {
+      guard let wire = p.input, wire.session == session, wire.model == current.model,
+        wire.revision == current.revision,
+        let frame = wire.frame(
+          table: negotiated.channels,
+          validate: { id, v in
+            // Pitch is in Hz, unlike the normalized channels of the catalog.
+            id == "audio.pitch"
+              ? ((0...2000).contains(v) ? v : nil) : ExpressionChannel.validate(id, v)
+          }),
+        order.accept(wire)
+      else { return nil }
+      return frame
+    }
+    guard p.values.isEmpty || p.values.count == Channel.all.count else { return nil }
+    let values = Dictionary(uniqueKeysWithValues: zip(Channel.all.map(\.id), p.values))
+    legacySequence += 1
+    let time = microseconds(now())
+    return InputFrame(
+      sessionID: legacySource, epoch: 0, sequence: legacySequence, captureTime: time,
+      duration: 33_333, faceTime: values.isEmpty ? nil : time, values: values,
+      confidence: values.mapValues { _ in 1 })
+  }
+  /// Audio state rides on active traffic only when the peer negotiated audio.
+  func piggyback(_ packet: inout Packet) {
+    if peerAudio { Microphone.shared.piggyback(&packet) }
+  }
+  func observe(_ packet: Packet) {
+    if peerAudio { Microphone.shared.observe(packet) }
+  }
+  @discardableResult func adopt(_ profile: Profile) -> Bool {
+    let p = ProfileStore.upgraded(profile)
     guard let f = files.first(where: { $0.id == p.model }) else { return false }
     if current.model != p.model {
       do {
@@ -193,9 +264,7 @@ final class Studio: ObservableObject {
       }
     }
     current = p
-    if let bytes = try? JSONEncoder().encode(p) {
-      UserDefaults.standard.set(bytes, forKey: "profile.v1")
-    }
+    ProfileStore.save(p, .standard)
     return true
   }
   func apply(_ p: Profile) {
@@ -214,8 +283,13 @@ final class Studio: ObservableObject {
         return
       }
       #if os(macOS)
+        if self.send != nil && self.negotiated == nil && next.v2 != self.current.v2 {
+          self.report("この設定は接続中のiPhoneでは使えません。iPhoneを更新してください")
+          return
+        }
         guard let send = self.send,
-          let bytes = try? JSONEncoder().encode(Change(base: p.revision, next: next))
+          let bytes = try? JSONEncoder().encode(
+            Change(base: p.revision, next: next, model: self.current.model))
         else {
           self.report("iPhoneに接続してから適用してください")
           return
@@ -234,11 +308,11 @@ final class Studio: ObservableObject {
       do {
         let f = try ModelFile.install(url)
         work.async {
-          if !self.files.contains(where: { $0.id == f.id }) {
-            self.files.append(f)
-          } else {
-            self.report("このモデルは登録済みです")
+          do {
+            if try self.registerModel(f) == .unchanged { self.report("このモデルは登録済みです") }
+          } catch {
             try? FileManager.default.removeItem(at: f.meta.deletingLastPathComponent())
+            self.report(error.localizedDescription)
           }
           self.publish()
           self.announce()
@@ -249,22 +323,37 @@ final class Studio: ObservableObject {
     }
   }
   let preview = PreviewEngine()
-  func sample(_ raw: [String: Float]) {
+  func sample(_ input: InputFrame) {
     guard localWatching || remoteWatching else { return }
 
-    if localWatching { preview.draw(raw) }
-    if remoteWatching {
-      send?(
-        Packet(
-          kind: "sample", id: remoteWatchID,
-          values: raw.isEmpty ? [] : Channel.all.map { raw[$0.id] ?? ($0.eye ? 1 : 0) }))
+    if localWatching { preview.draw(input) }
+    guard remoteWatching, let send else { return }
+    var packet = Packet(kind: "sample", id: remoteWatchID)
+    if let negotiated, let session {
+      packet.input = WireInput(
+        input, session: session, model: current.model, revision: current.revision,
+        table: negotiated.channels)
+      piggyback(&packet)
+    } else if Channel.all.contains(where: { input.values[$0.id] != nil }) {
+      packet.values = Channel.all.map { input.values[$0.id] ?? ($0.eye ? 1 : 0) }
     }
+    send(packet)
   }
   func watch(_ owner: UUID, _ draft: Profile?) {
     work.async {
       let previous = self.localWatching
       if let draft, let file = self.files.first(where: { $0.id == draft.model }) {
-        if !previous { self.watchID = UUID() }
+        if !previous {
+          self.watchID = UUID()
+          self.order = InputOrder()
+        }
+        var draft = draft
+        #if os(macOS)
+          // Show what an older iPhone will actually render.
+          if self.send != nil && self.negotiated == nil {
+            draft.v2 = ExpressionSettings(preset: .legacy)
+          }
+        #endif
         self.preview.configure(owner, file, draft, request: self.watchID)
         self.localWatching = true
       } else {
@@ -291,9 +380,19 @@ final class PreviewEngine: ObservableObject {
   var request = UUID()
   var previewPose: PoseEngine?
   var renderer: Renderer?
+  /// Changes whenever the drawn model does, so a GPU draw still in flight is dropped.
+  private var generation = UUID()
+  func refresh(_ files: [ModelFile]) {
+    guard let owner, let file, let next = files.first(where: { $0.id == file.id }),
+      next.manifest != file.manifest
+    else { return }
+    configure(owner, next, profile, request: request)
+  }
   func configure(_ id: UUID, _ f: ModelFile, _ draft: Profile, request: UUID) {
-    if owner != id || profile.model != draft.model {
+    if owner != id || profile.model != draft.model || file?.manifest != f.manifest {
       previewPose = try? PoseEngine(f)
+      generation = UUID()
+      gpu.async { self.renderer = nil }
       DispatchQueue.main.async {
         self.image = nil
         self.value = [:]
@@ -308,18 +407,19 @@ final class PreviewEngine: ObservableObject {
     owner = nil
     file = nil
     previewPose = nil
+    generation = UUID()
     DispatchQueue.main.async {
       self.image = nil
       self.value = [:]
     }
     gpu.async { self.renderer = nil }
   }
-  func draw(_ raw: [String: Float]) {
+  func draw(_ input: InputFrame) {
     guard let owner, let file, let engine = previewPose else { return }
-    let values = engine.values(raw, profile)
+    let values = engine.values(input, profile)
     guard !busy else { return }
     busy = true
-    let ticket = request
+    let ticket = request, drawn = generation
     gpu.async {
       let result: (CGImage, [String: Float])? = autoreleasepool {
         if self.renderer?.avatar.fingerprint != file.id {
@@ -332,7 +432,7 @@ final class PreviewEngine: ObservableObject {
       }
       work.async {
         self.busy = false
-        guard self.owner == owner, self.request == ticket else { return }
+        guard self.owner == owner, self.request == ticket, self.generation == drawn else { return }
         if let result {
           DispatchQueue.main.async {
             self.image = result.0

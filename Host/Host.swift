@@ -54,6 +54,7 @@ private final class Playout {
 final class Path {
   fileprivate let frames = Playout(), samples = Playout()
   var info: Packet?
+  var capabilities: Capabilities?
   var usbID = "", idleStart = false
   var sentPolicy: Route?
   let id = UUID(), mode: Mode
@@ -111,10 +112,10 @@ final class Session {
     stall?.cancel()
     stall = nil
     camera.stop()
+    Studio.shared.attach(nil)
     candidate?.close()
     active?.close()
     active = nil
-    Studio.shared.attach(nil)
     candidate = nil
     lastSequence = 0
     paused = false
@@ -141,6 +142,12 @@ final class Session {
       r.close()
       if let a = active {
         a.link?.send(Packet(kind: "commit", id: a.id))
+        // The iPhone may have switched to the candidate already and drops its subscriptions
+        // on every commit, so announce this route and subscribe again.
+        if r.commitSent || r.idleStart {
+          Studio.shared.attach(
+            { [weak a] packet in a?.link?.send(packet) }, session: a.id, peer: a.capabilities)
+        }
         if !paused { armStall() }
       }
       if active == nil || (policy != .auto && active?.mode.usb != r.mode.usb) {
@@ -222,7 +229,7 @@ final class Session {
         Packet(
           kind: "prepare", id: r.id, mode: r.mode, hash: a.fingerprint, seq: r.idleStart ? 1 : 0,
           image: Data(Studio.shared.files.map(\.id).joined(separator: ",").utf8),
-          policy: self.policy))
+          policy: self.policy, capabilities: .local))
     }
     l.closed = { [weak self, weak r, weak l] s in
       guard let self, let r, r.link === l else { return }
@@ -292,7 +299,8 @@ final class Session {
     guard r === candidate, r.link?.dead == false else { return }
     let old = active
     active = r
-    Studio.shared.attach { [weak r] packet in r?.link?.send(packet) }
+    Studio.shared.attach(
+      { [weak r] packet in r?.link?.send(packet) }, session: r.id, peer: r.capabilities)
     if let info = r.info { Studio.shared.receive(info) }
     paused = r.idleStart
     attempted.removeAll()
@@ -307,8 +315,15 @@ final class Session {
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
     if p.kind == "studio" { r.info = p }
+    if p.id == r.id, let capabilities = p.capabilities { r.capabilities = capabilities }
+    if r === active && p.id == r.id && p.kind == "frame" { Studio.shared.observe(p) }
+    if p.kind.hasPrefix("audio") {
+      if r === active { Microphone.shared.receive(p) }
+      return
+    }
     if p.kind == "sample" {
       guard r === active else { return }
+      Studio.shared.observe(p)
       r.samples.enqueue(p) { [weak self, weak r] packet in
         guard let self, let r, r === self.active else { return }
         Studio.shared.receive(packet)

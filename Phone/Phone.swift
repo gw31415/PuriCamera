@@ -75,6 +75,49 @@ final class Tracker: NSObject, ARSessionDelegate {
     peers[id]?.send(Packet(kind: "request", id: p.id, mode: m, policy: route))
   }
   var face = [String: Float]()
+  /// Input history identity. It outlives route changes; each camera session is a new epoch.
+  private let source = UUID()
+  private var epoch: UInt64 = 0, inputSequence: UInt64 = 0
+  private var faceTime: Int64?, captureLag: Double?
+  private var neutralPosition: SIMD3<Float>?, positionSum = SIMD3<Float>()
+  private func inputFrame(fresh: Bool) -> InputFrame {
+    inputSequence += 1
+    let values = fresh ? face : [:]
+    var input = InputFrame(
+      sessionID: source, epoch: epoch, sequence: inputSequence, captureTime: microseconds(now()),
+      duration: 33_333, faceTime: fresh ? faceTime : nil, values: values,
+      confidence: values.mapValues { _ in 1 })
+    Microphone.shared.enrich(&input)
+    return input
+  }
+  private static let blendShapes: [(String, ARFaceAnchor.BlendShapeLocation)] = [
+    ("browDownLeft", .browDownLeft), ("browDownRight", .browDownRight),
+    ("browInnerUp", .browInnerUp), ("browOuterUpLeft", .browOuterUpLeft),
+    ("browOuterUpRight", .browOuterUpRight), ("cheekPuff", .cheekPuff),
+    ("cheekSquintLeft", .cheekSquintLeft), ("cheekSquintRight", .cheekSquintRight),
+    ("eyeBlinkLeft", .eyeBlinkLeft), ("eyeBlinkRight", .eyeBlinkRight),
+    ("eyeLookDownLeft", .eyeLookDownLeft), ("eyeLookDownRight", .eyeLookDownRight),
+    ("eyeLookInLeft", .eyeLookInLeft), ("eyeLookInRight", .eyeLookInRight),
+    ("eyeLookOutLeft", .eyeLookOutLeft), ("eyeLookOutRight", .eyeLookOutRight),
+    ("eyeLookUpLeft", .eyeLookUpLeft), ("eyeLookUpRight", .eyeLookUpRight),
+    ("eyeSquintLeft", .eyeSquintLeft), ("eyeSquintRight", .eyeSquintRight),
+    ("eyeWideLeft", .eyeWideLeft), ("eyeWideRight", .eyeWideRight),
+    ("jawForward", .jawForward), ("jawLeft", .jawLeft), ("jawOpen", .jawOpen),
+    ("jawRight", .jawRight), ("mouthClose", .mouthClose),
+    ("mouthDimpleLeft", .mouthDimpleLeft), ("mouthDimpleRight", .mouthDimpleRight),
+    ("mouthFrownLeft", .mouthFrownLeft), ("mouthFrownRight", .mouthFrownRight),
+    ("mouthFunnel", .mouthFunnel), ("mouthLeft", .mouthLeft),
+    ("mouthLowerDownLeft", .mouthLowerDownLeft), ("mouthLowerDownRight", .mouthLowerDownRight),
+    ("mouthPressLeft", .mouthPressLeft), ("mouthPressRight", .mouthPressRight),
+    ("mouthPucker", .mouthPucker), ("mouthRight", .mouthRight),
+    ("mouthRollLower", .mouthRollLower), ("mouthRollUpper", .mouthRollUpper),
+    ("mouthShrugLower", .mouthShrugLower), ("mouthShrugUpper", .mouthShrugUpper),
+    ("mouthSmileLeft", .mouthSmileLeft), ("mouthSmileRight", .mouthSmileRight),
+    ("mouthStretchLeft", .mouthStretchLeft), ("mouthStretchRight", .mouthStretchRight),
+    ("mouthUpperUpLeft", .mouthUpperUpLeft), ("mouthUpperUpRight", .mouthUpperUpRight),
+    ("noseSneerLeft", .noseSneerLeft), ("noseSneerRight", .noseSneerRight),
+    ("tongueOut", .tongueOut),
+  ]
   var seq: UInt64 = 0, encoding = false
   var neutral: simd_quatf?, samples: Float = 0
   var pose: PoseEngine?
@@ -88,6 +131,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   func resumeLocal() {
     foreground = true
     Studio.shared.demand = { [weak self] _ in self?.syncCamera() }
+    Microphone.shared.refresh()
     syncCamera()
   }
   func start(_ code: String) {
@@ -136,6 +180,14 @@ final class Tracker: NSObject, ARSessionDelegate {
         remotePreview: Studio.shared.remoteWatching,
         activeRequests: requests.keys.contains { !paused.contains($0) }
       ).wanted
+    // The microphone serves real previews and streams only, never recentering alone.
+    Microphone.shared.setDemand(
+      Studio.shared.allowsAudio
+        && TrackingDemand(
+          foreground: foreground, localPreview: Studio.shared.localWatching,
+          listening: listener != nil, remotePreview: Studio.shared.remoteWatching,
+          activeRequests: committed.map { requests[$0] != nil && !paused.contains($0) } ?? false
+        ).wanted)
     // The tick follows demand, so a paired Mac still gets neutral frames without a camera.
     let changed = wanted != streaming
     if changed {
@@ -170,6 +222,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   }
   func retryCamera() {
     if tracking.reset() == .stop { endSession() }
+    Microphone.shared.refresh()
     syncCamera()
   }
   private func startTicking() {
@@ -192,6 +245,8 @@ final class Tracker: NSObject, ARSessionDelegate {
   private func runSession() {
     let session = ARSession()
     ar = session
+    epoch += 1
+    captureLag = nil
     session.delegateQueue = work
     session.delegate = self
     let config = ARFaceTrackingConfiguration()
@@ -204,7 +259,8 @@ final class Tracker: NSObject, ARSessionDelegate {
     ar?.pause()
     ar = nil
     face = [:]
-    Studio.shared.sample([:])
+    faceTime = nil
+    Studio.shared.sample(inputFrame(fresh: false))
   }
   private func watchFrames() {
     guard let token = tracking.watchdog else { return }
@@ -237,6 +293,10 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
     link.packet = { [weak self, weak link] p in
       guard let self, let link else { return }
+      if self.committed == id, p.kind.hasPrefix("audio") {
+        Microphone.shared.receive(p)
+        return
+      }
       if self.committed == id,
         p.kind.hasPrefix("model") || ["studio", "modify", "watch"].contains(p.kind)
       {
@@ -269,18 +329,20 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.requests[id] = p
         if p.seq == 1 {
           self.paused.insert(id)
-          link.send(Packet(kind: "ready", id: p.id))
+          link.send(Packet(kind: "ready", id: p.id, capabilities: .local))
         }
         self.syncCamera()
       } else if p.kind == "commit", self.requests[id]?.id == p.id {
         self.committed = id
-        Studio.shared.attach { [weak link] in link?.send($0) }
+        Studio.shared.attach(
+          { [weak link] in link?.send($0) }, session: p.id,
+          peer: self.requests[id]?.capabilities)
         self.syncCamera()
         if let route = self.requests[id]?.policy { self.preference(route) }
         self.status(
           self.paused.contains(id)
             ? "Macの外部アプリ待ち" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "Macへ表情を送信中")
-        link.send(Packet(kind: "ack", id: p.id))
+        link.send(Packet(kind: "ack", id: p.id, capabilities: .local))
       }
     }
     link.start()
@@ -289,6 +351,9 @@ final class Tracker: NSObject, ARSessionDelegate {
     let wasForeground = foreground
     // Link closure callbacks reconcile tracking while we tear down the session.
     foreground = false
+    // A settings-page trial is demand of its own; no view may get to end it in the background.
+    Microphone.shared.setTrial(false)
+    Microphone.shared.setDemand(false)
     defer { foreground = wasForeground && !background }
     listener?.cancel()
     listener = nil
@@ -338,6 +403,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   func calibrate() {
     samples = 0
     neutral = nil
+    neutralPosition = nil
   }
   func session(_ session: ARSession, didFailWithError error: Error) {
     guard session === ar else { return }
@@ -353,11 +419,14 @@ final class Tracker: NSObject, ARSessionDelegate {
     guard session === ar else { return }
     tracking.interrupt()
     face = [:]
+    faceTime = nil
+    Microphone.shared.refresh()
     status(lastStatus)
   }
   func sessionInterruptionEnded(_ session: ARSession) {
     guard session === ar else { return }
     tracking.interruptionEnded()
+    Microphone.shared.refresh()
     watchFrames()
     if calibrationID == nil {
       if samples < 30 { calibrate() }
@@ -368,8 +437,12 @@ final class Tracker: NSObject, ARSessionDelegate {
     status(lastStatus)
   }
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
-    guard session === ar, tracking.frame(capture: frame.timestamp),
-      let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked
+    guard session === ar else { return }
+    let interrupted = tracking.interrupted
+    guard tracking.frame(capture: frame.timestamp) else { return }
+    // ARKit can omit the end of an interruption; the first new frame stands in for it.
+    if interrupted { Microphone.shared.refresh() }
+    guard let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked
     else { return }
     let cam = frame.camera
     let portrait = cam.viewMatrix(for: .portrait)
@@ -384,11 +457,17 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
     let orientation = RotationFilter.corrected(
       poseInPortrait, quarterTurn: quarter, roll: roll ?? 0)
+    let column = (portrait * a.transform).columns.3
+    let position = RotationFilter.corrected(
+      simd_quatf(angle: 0, axis: SIMD3<Float>(0, 0, 1)), quarterTurn: quarter, roll: roll ?? 0
+    ).act(SIMD3<Float>(column.x, column.y, column.z))
     if calibrationID != nil {
       count += 1
       candidate = simd_slerp(candidate ?? orientation, orientation, 1 / Float(count))
+      positionSum = count == 1 ? position : positionSum + position
       if count == 30 {
         neutral = candidate
+        neutralPosition = positionSum / 30
         samples = 30
         calibrationID = nil
         reportCalibration(nil)
@@ -398,6 +477,8 @@ final class Tracker: NSObject, ARSessionDelegate {
     } else if samples < 30 {
       samples += 1
       neutral = simd_slerp(neutral ?? orientation, orientation, 1 / samples)
+      let previous = neutralPosition ?? position
+      neutralPosition = previous + (position - previous) / samples
     }
     let m = simd_float3x3(orientation * (neutral ?? orientation).inverse)
     let v =
@@ -416,7 +497,30 @@ final class Tracker: NSObject, ARSessionDelegate {
         - b(.mouthFrownRight), "ParamBrowLY": b(.browInnerUp) - b(.browDownLeft),
       "ParamBrowRY": b(.browInnerUp) - b(.browDownRight),
     ]
+    for (name, location) in Self.blendShapes {
+      if let value = a.blendShapes[location] { face["arkit." + name] = value.floatValue }
+    }
+    // Metres from the calibrated position; +x is the person's own left.
+    let offset = position - (neutralPosition ?? position)
+    face["head.x"] = offset.x
+    face["head.y"] = offset.y
+    face["head.z"] = offset.z
+    // ARKit's capture clock is normally uptime. Shift it only when it evidently is not.
+    let lag = now() - frame.timestamp
+    let smallest = min(captureLag ?? lag, lag)
+    captureLag = smallest
+    faceTime = microseconds(
+      min(now(), frame.timestamp + ((0..<1).contains(smallest) ? 0 : smallest)))
     tracking.face(received: now())
+  }
+  /// Frames before the commit announce capabilities; committed ones carry audio state.
+  private func sendFrame(_ packet: inout Packet, to id: UUID) {
+    if id == committed {
+      Studio.shared.piggyback(&packet)
+    } else {
+      packet.capabilities = .local
+    }
+    peers[id]?.send(packet)
   }
   func frame() {
     let heat = ProcessInfo.processInfo.thermalState
@@ -442,12 +546,12 @@ final class Tracker: NSObject, ARSessionDelegate {
     let time = now()
     let fresh = tracking.fresh(at: time)
     if (tracking.label(at: time), fresh) != shown { status(lastStatus) }
-    let raw = fresh ? face : [:]
-    Studio.shared.sample(raw)
+    let input = inputFrame(fresh: fresh)
+    Studio.shared.sample(input)
     guard let avatar, let pose, requests.keys.contains(where: { !paused.contains($0) }) else {
       return
     }
-    let values = pose.values(raw, Studio.shared.current)
+    let values = pose.values(input, Studio.shared.current)
     seq += 1
     let n = seq
     var video = [UUID: UUID]()
@@ -455,10 +559,10 @@ final class Tracker: NSObject, ARSessionDelegate {
       if p.mode.phone {
         video[id] = p.id
       } else {
-        peers[id]?.send(
-          Packet(
-            kind: "frame", id: p.id, hash: avatar.fingerprint, seq: n, values: values,
-            heat: heat.rawValue))
+        var packet = Packet(
+          kind: "frame", id: p.id, hash: avatar.fingerprint, seq: n, values: values,
+          heat: heat.rawValue)
+        sendFrame(&packet, to: id)
       }
     }
     if !requests.values.contains(where: { $0.mode.phone }) {
@@ -480,10 +584,10 @@ final class Tracker: NSObject, ARSessionDelegate {
           guard let self, self.engine === current else { return }
           self.encoding = false
           for (id, g) in targets where self.requests[id]?.id == g {
-            self.peers[id]?.send(
-              Packet(
-                kind: data == nil ? "error" : "frame", id: g, seq: n, image: data,
-                heat: heat.rawValue))
+            var packet = Packet(
+              kind: data == nil ? "error" : "frame", id: g, seq: n, image: data,
+              heat: heat.rawValue)
+            self.sendFrame(&packet, to: id)
           }
         }
       }
@@ -748,7 +852,7 @@ struct Dashboard: View {
           if p == .settings {
             List {
               Section("Live2D") {
-                ForEach([Page.face, .parameters, .models]) { q in
+                ForEach([Page.face, .expression, .audio, .parameters, .models]) { q in
                   NavigationLink {
                     PhoneSettingsPage(page: q).navigationTitle(q.rawValue)
                   } label: {

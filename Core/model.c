@@ -546,19 +546,20 @@ psm__alloc_model(struct psm__arena *arena, psm__u8 ver,
 
   /* Set up draw order group items */
   if (cnt->draw_groups > 0 && do_items && src->draw_group_src.obj_len) {
-    struct psm__draw_item *ip = do_items;
+    /* Running item offset; the range check keeps it within cnt->draw_items. */
+    psm__i32 offset = 0;
     for (psm__i32 i = 0; i < cnt->draw_groups; i++) {
       struct psm__draw_group *grp = &m->draw_groups.groups[i];
 
       psm__i32 count = src->draw_group_src.obj_len[i];
-      if (!psm__valid_range(ip - do_items, count, cnt->draw_items)) {
+      if (!psm__valid_range(offset, count, cnt->draw_items)) {
         grp->items = NULL;
         grp->count = 0;
         continue;
       }
-      grp->items = ip;
+      grp->items = do_items + offset;
       grp->count = count;
-      if (count > 0) ip += count;
+      offset += count;
     }
   }
 

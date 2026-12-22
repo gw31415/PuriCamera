@@ -1,0 +1,174 @@
+import SwiftUI
+
+/// Mirrors AudioCapture for SwiftUI. Every call hops to work; state arrives on main.
+@MainActor
+final class AudioDeviceModel: ObservableObject {
+  static let shared = AudioDeviceModel()
+  @Published var state = AudioCaptureState()
+  @Published var inputs: [AudioInput] = []
+  private var known: AudioInput?
+
+  init() {
+    // The shared model lives as long as the process, like the capture it mirrors.
+    work.async {
+      let capture = AudioCapture.shared
+      capture.onState = { snapshot in
+        DispatchQueue.main.async { AudioDeviceModel.shared.apply(snapshot) }
+      }
+      capture.refresh()
+    }
+  }
+  private func apply(_ snapshot: AudioCaptureState) {
+    state = snapshot
+    if known != snapshot.input {
+      known = snapshot.input
+      work.async { [weak self] in
+        let inputs = AudioCapture.shared.inputs
+        DispatchQueue.main.async { self?.inputs = inputs }
+      }
+    }
+  }
+  func appear() {
+    work.async {
+      let inputs = AudioCapture.shared.inputs
+      DispatchQueue.main.async { self.inputs = inputs }
+      AudioCapture.shared.refresh()
+    }
+  }
+  /// Leaving the page ends a learning session; nothing else records without demand.
+  func disappear() {
+    if state.learning != nil { work.async { AudioCapture.shared.cancelLearning() } }
+  }
+  func enable() { work.async { AudioCapture.shared.requestConsent() } }
+  func disable() { work.async { AudioCapture.shared.revokeConsent() } }
+  func select(_ id: String) { work.async { AudioCapture.shared.selectInput(id) } }
+  func learn() { work.async { AudioCapture.shared.beginLearning() } }
+  func cancelLearning() { work.async { AudioCapture.shared.cancelLearning() } }
+  func resetLearning() { work.async { AudioCapture.shared.resetLearning() } }
+  func openSettings() {
+    #if os(iOS)
+      if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+    #else
+      if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+        NSWorkspace.shared.open(url)
+      }
+    #endif
+  }
+}
+
+/// Sections for a Form: local microphone consent, input device and per-mic vowel learning.
+/// The toggle is the only control that can show the system permission prompt.
+struct AudioDeviceSettings: View {
+  @ObservedObject private var model = AudioDeviceModel.shared
+  private static let kana = ["無音": "静かにする", "A": "ア", "I": "イ", "U": "ウ", "E": "エ", "O": "オ"]
+
+  private var consent: Binding<Bool> {
+    Binding(
+      get: { model.state.consent },
+      set: { if $0 { model.enable() } else { model.disable() } })
+  }
+  private var selection: Binding<String> {
+    Binding(get: { model.state.preferred }, set: { model.select($0) })
+  }
+
+  private var status: some View {
+    Group {
+      if model.state.permission == .denied {
+        Label("マイクの許可がありません", systemImage: "mic.slash")
+        Button("設定アプリを開く") { model.openSettings() }
+      } else if model.state.consent {
+        Label(model.state.reason, systemImage: model.state.available ? "mic.fill" : "mic.slash")
+          .foregroundStyle(model.state.available ? .primary : .secondary)
+      } else {
+        Text("オフ").foregroundStyle(.secondary)
+      }
+      if !model.state.notice.isEmpty {
+        Text(model.state.notice).font(.callout).foregroundStyle(.secondary)
+      }
+    }
+  }
+  private var meter: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ProgressView(value: model.state.level) { Text("入力レベル") }.progressViewStyle(.linear)
+      ProgressView(value: model.state.speech) { Text("発話") }.progressViewStyle(.linear)
+    }
+  }
+  private var device: some View {
+    Picker("入力デバイス", selection: selection) {
+      Text("システムの既定").tag("")
+      ForEach(model.inputs) { input in Text(input.name).tag(input.id) }
+    }
+  }
+  private var learning: some View {
+    Group {
+      if let l = model.state.learning {
+        VStack(alignment: .leading, spacing: 8) {
+          Text(l.label == "無音" ? "無音を学習中" : "「\(Self.kana[l.label] ?? l.label)」を学習中")
+            .font(.headline)
+          Text(
+            l.recording
+              ? l.label == "無音" ? "静かにしてください" : "「\(Self.kana[l.label] ?? l.label)」と発音してください"
+              : "準備中…"
+          ).font(.callout).foregroundStyle(.secondary)
+          ProgressView(value: l.recording ? l.progress : 0).progressViewStyle(.linear)
+          ProgressView(value: l.level).progressViewStyle(.linear).tint(.green)
+            .accessibilityLabel("学習中の入力レベル")
+          Text("\(l.repetition)/3回目").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+        }
+        Button("学習を中止", role: .destructive) { model.cancelLearning() }
+      } else {
+        HStack {
+          Text("このマイクの学習")
+          Spacer()
+          Text(model.state.learned == nil ? "未学習" : "完了").foregroundStyle(.secondary)
+        }
+        Button(model.state.learned == nil ? "学習を開始" : "もう一度学習") { model.learn() }
+          .disabled(!model.state.active)
+        if model.state.learned != nil {
+          Button("学習内容を削除", role: .destructive) { model.resetLearning() }
+        }
+        if !model.state.issue.isEmpty {
+          Label(model.state.issue, systemImage: "exclamationmark.triangle").font(.callout)
+        }
+      }
+    }
+  }
+
+  var body: some View {
+    Group {
+      Section {
+        Toggle("この端末のマイクを使う", isOn: consent).disabled(model.state.requesting)
+        if model.state.requesting {
+          HStack {
+            ProgressView()
+            Text("OSに許可を確認中")
+          }
+        }
+        status
+        if model.state.available { meter }
+      } header: {
+        Text("マイク")
+      } footer: {
+        Text("許可した端末のマイクだけを使います。音声は端末内で解析し、保存も送信もしません。")
+      }
+      #if os(macOS)
+        Section {
+          device
+        } header: {
+          Text("入力デバイス")
+        } footer: {
+          Text("取り外したデバイスは、つなぎ直すまでシステムの既定に切り替わります。")
+        }
+      #endif
+      Section {
+        learning
+      } header: {
+        Text("母音の学習")
+      } footer: {
+        Text("無音と「アイウエオ」を各3回ずつ、はっきり発音します。音声は保存せず、特徴量の平均とばらつきだけをこの端末に保存します。この端末のマイクが音声の入力元として使用中のときに学習できます。")
+      }
+    }
+    .onAppear { model.appear() }
+    .onDisappear { model.disappear() }
+  }
+}

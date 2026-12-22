@@ -30,6 +30,8 @@
 	<string>仮想カメラへの出力を管理します。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>iPhoneからアバター映像を受信します。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>音声連動を有効にしたときに声から口の動きを推定します。iPhoneには音声の特徴量だけを送ります。</string>
 	<key>NSSystemExtensionUsageDescription</key>
 	<string>会議アプリにLive2D映像を提供します。</string>
 </dict>
