@@ -565,9 +565,9 @@ struct Dashboard: View {
         home
         if !state.code.isEmpty && !state.registering {
           if wide {
-            ScrollView { controls }.frame(width: min(376, g.size.width * 0.49))
+            ScrollView { controls.padding(.vertical) }.frame(width: min(376, g.size.width * 0.49))
           } else {
-            controls
+            controls.padding(.bottom, 8)
           }
         }
       }

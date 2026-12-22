@@ -132,7 +132,7 @@ struct AdjustmentRow: View {
     self.bounds = bounds
   }
   var body: some View {
-    VStack(spacing: 4) {
+    VStack {
       HStack {
         Text(label)
         Spacer()
@@ -284,7 +284,7 @@ struct Editor: View {
         Text("変更を適用").frame(maxWidth: .infinity)
       }.buttonStyle(.borderedProminent).controlSize(.large).disabled(
         !valid || stale || studio.pending || !canEdit)
-    }.padding(10)
+    }.padding(.horizontal).padding(.vertical, 12)
   }
   var canEdit: Bool {
     #if os(macOS)
@@ -298,7 +298,7 @@ struct Editor: View {
       let wide = geo.size.width > geo.size.height
       if wide {
         HStack(spacing: 0) {
-          preview.padding(12).frame(width: geo.size.width * 0.47)
+          preview.padding().frame(width: geo.size.width * 0.47)
           VStack(spacing: 0) {
             form
             actions
@@ -306,7 +306,8 @@ struct Editor: View {
         }
       } else {
         VStack(spacing: 0) {
-          preview.frame(maxHeight: min(geo.size.height * 0.38, 260)).padding(.horizontal, 12)
+          preview.frame(maxHeight: min(geo.size.height * 0.38, 260)).padding(.horizontal).padding(
+            .top)
           form
           actions
         }
@@ -331,6 +332,14 @@ struct Editor: View {
     }
   }
 }
+// Keep native list insets. Add space inside the label so the whole row stays tappable.
+private struct DetailRow: ViewModifier {
+  @ScaledMetric(relativeTo: .body) private var inset: CGFloat = 5
+  func body(content: Content) -> some View {
+    content.padding(.vertical, inset).contentShape(Rectangle())
+  }
+}
+
 struct FaceView: View {
   @ObservedObject var studio = Studio.shared
   var body: some View {
@@ -349,7 +358,7 @@ struct FaceView: View {
                 Text(v.gain.formatted(.number.precision(.fractionLength(2))) + "×").foregroundStyle(
                   .secondary
                 ).monospacedDigit()
-              }
+              }.modifier(DetailRow())
             }
           }
         }
@@ -363,19 +372,35 @@ struct ParameterList: View {
   @State private var group = ""
   @State private var modified = false
   @State private var confirm = false
+
+  private func filters(_ groups: [String]) -> some View {
+    let picker = Picker("部位", selection: $group) {
+      Text("すべて").tag("")
+      ForEach(groups, id: \.self) { Text($0).tag($0) }
+    }.labelsHidden().pickerStyle(.menu)
+    let changed = Toggle("変更のみ", isOn: $modified).toggleStyle(.button)
+    return ViewThatFits(in: .horizontal) {
+      HStack {
+        picker.fixedSize()
+        Spacer(minLength: 16)
+        changed.fixedSize()
+      }
+      VStack(alignment: .leading) {
+        picker
+        changed
+      }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(.horizontal)
+    .padding(.top)
+    .padding(.bottom, 8)
+  }
+
   var body: some View {
     let params = studio.parameters
     let groups = Array(Set(params.map(\.group))).sorted()
     let map = studio.selection.params[studio.selection.model] ?? [:]
-    VStack {
-      HStack {
-        Picker("部位", selection: $group) {
-          Text("すべて").tag("")
-          ForEach(groups, id: \.self) { Text($0).tag($0) }
-        }.labelsHidden()
-        Spacer()
-        Toggle("変更のみ", isOn: $modified).toggleStyle(.button)
-      }.padding(.horizontal)
+    VStack(spacing: 0) {
+      filters(groups)
       List {
         ForEach(groups.filter { group.isEmpty || group == $0 }, id: \.self) { section in
           let rows = params.filter {
@@ -389,23 +414,28 @@ struct ParameterList: View {
                   Editor(param: p, profile: studio.selection)
                 } label: {
                   HStack {
-                    VStack(alignment: .leading) {
+                    VStack(alignment: .leading, spacing: 4) {
                       Text(p.name)
                       Text(p.id).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     if map[p.id] != nil {
                       Image(systemName: "slider.horizontal.3").foregroundStyle(.blue)
                     } else {
-                      Text(p.base.formatted()).foregroundStyle(.secondary)
+                      Text(p.base.formatted()).monospacedDigit().foregroundStyle(.secondary)
                     }
-                  }
+                  }.modifier(DetailRow())
                 }
               }
             }
           }
         }
-        if !map.isEmpty { Button("このモデルの調整をリセット", role: .destructive) { confirm = true } }
+        if !map.isEmpty {
+          Section {
+            Button("このモデルの調整をリセット", role: .destructive) { confirm = true }.modifier(DetailRow())
+          }
+        }
       }.searchable(text: $search, prompt: "名前・IDで検索")
     }.confirmationDialog("このモデルの調整をリセットしますか？", isPresented: $confirm) {
       Button("リセット", role: .destructive) {
@@ -438,14 +468,14 @@ struct ModelsView: View {
               Image(systemName: selected ? "checkmark.circle.fill" : "person.crop.square").font(
                 .title2
               ).foregroundStyle(selected ? Color.accentColor : .secondary)
-              VStack(alignment: .leading) {
+              VStack(alignment: .leading, spacing: 4) {
                 Text(model.name)
                 Text(!studio.connected ? "接続待ち" : match ? "両端末で一致" : "相手側に同じモデルがありません").font(
                   .caption
                 ).foregroundStyle(.secondary)
               }
               Spacer()
-            }
+            }.modifier(DetailRow())
           }.disabled(selected || !canChoose || studio.pending)
         }
       }
