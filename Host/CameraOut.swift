@@ -26,6 +26,21 @@ final class Activation: NSObject, OSSystemExtensionRequestDelegate {
   }
 }
 final class CameraOut {
+  var demandChanged: () -> Void = {}
+  var received: () -> Void = {}
+  var listeners = [UInt32: CMIOObjectPropertyListenerBlock]()
+  func observe(_ key: UInt32, _ action: @escaping () -> Void) throws {
+    var a = address(key)
+    let block: CMIOObjectPropertyListenerBlock = { [weak self, stream] _, _ in
+      guard self?.stream == stream, self?.queue != nil else { return }
+      action()
+    }
+    guard CMIOObjectAddPropertyListenerBlock(stream, &a, work, block) == 0 else {
+      stop()
+      throw Failure("カメラ拡張の通知を登録できません")
+    }
+    listeners[key] = block
+  }
   var device: UInt32 = 0, stream: UInt32 = 0
   var queue: CMSimpleQueue?
   func address(_ key: UInt32) -> CMIOObjectPropertyAddress {
@@ -66,6 +81,8 @@ final class CameraOut {
         device = d
         stream = s
         queue = target
+        try observe(0x6c32_646d, demandChanged)
+        try observe(0x6c32_6f6b, received)
         return
       }
     }
@@ -85,6 +102,11 @@ final class CameraOut {
   var idle: Bool { text(stream, 0x6c32_646d) == "0" }
   var ack: Int64 { Int64(text(stream, 0x6c32_6f6b) ?? "") ?? 0 }
   func stop() {
+    for (key, block) in listeners {
+      var a = address(key)
+      CMIOObjectRemovePropertyListenerBlock(stream, &a, work, block)
+    }
+    listeners.removeAll()
     if queue != nil { CMIODeviceStopStream(device, stream) }
     queue = nil
   }

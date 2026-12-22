@@ -9,17 +9,17 @@ extension Mode {
 final class Path {
   var usbID = "", idleStart = false
   var sentPolicy: Route?
-  let id = UUID(), mode: Mode, started = now()
-  var link: Link?, browser: NWBrowser?, proxy: Process?
-  var options = [NWEndpoint](), attempted = Set<NWEndpoint>()
+  let id = UUID(), mode: Mode
+  var link: Link?, proxy: Process?
+  var endpoint: NWEndpoint?, commitSent = false
   let gpu = DispatchQueue(label: "avatar.path", qos: .userInitiated)
   var renderer: Renderer?, codec = Codec(), drawing = false, latest: Packet?
   var gpuTime = 0.0
-  var since = 0.0, hold = 0.0, lastCommit = 0.0
-  var waiting: Int64?, sequence: UInt64 = 0, ack = false, lastFrame = now()
+  var hold = 0.0
+  var waiting: Int64?, sequence: UInt64 = 0
   init(_ m: Mode) { mode = m }
   func close() {
-    browser?.cancel()
+
     link?.closed = nil
     link?.close()
     if let proxy, proxy.isRunning { proxy.terminate() }
@@ -28,60 +28,59 @@ final class Path {
   deinit { close() }
 }
 final class Session {
-  var watchdog: DispatchSourceTimer?
+  var discovery: NWBrowser?, cables: CableEvents?
+  var nearby = Set<NWEndpoint>(), attempted = Set<NWEndpoint>(), failedUSB = Set<String>()
   var policy = Route.auto, desiredPhone = false
-  var nextAttempt = 0.0, cooldown = 0.0, failures = 0, usbIndex = 0
+  var stall: DispatchSourceTimer?
   var connected = [String]()
   var preference: (Route, Bool) -> Void = { _, _ in }
   var active: Path?, candidate: Path?, avatar: Avatar?
   var code = "", udid = ""
   let camera = CameraOut()
-  var lastArrival = 0.0, receiptID: Int64 = 0, idleSince = 0.0, paused = false
-  var timer: DispatchSourceTimer?, lastPing = 0.0, lastSequence: UInt64 = 0
+  var paused = false
+  var lastSequence: UInt64 = 0
   var signal: (String, Mode?, Bool) -> Void = { _, _, _ in }
   var metrics: (String) -> Void = { _ in }
+  var frameCount = 0
   var lastWall = now(), lastCPU = clock()
   func report(_ p: Packet, _ r: Path) {
     let tick = clock()
     let wall = now()
     let cpu = 100 * Double(tick - lastCPU) / Double(CLOCKS_PER_SEC) / max(0.001, wall - lastWall)
+    let elapsed = wall - lastWall
     lastCPU = tick
     lastWall = wall
     let heat = [0: "通常", 1: "温かい", 2: "高温", 3: "過熱"][p.heat] ?? "不明"
     let gpu = r.mode.phone ? "—" : String(format: "%.1f ms", r.gpuTime)
     metrics(
       String(
-        format: "Host CPU %.0f%%   Metal %@\n往復 %.0f ms   iPhone %@", cpu, gpu,
-        max(0, wall * 1000 - Double(p.seq)), heat))
+        format: "Host CPU %.0f%%   Metal %@\n受信 %.0f fps   iPhone %@", cpu, gpu,
+        Double(frameCount) / elapsed, heat))
   }
   func update(_ s: String) { signal(s, active?.mode, candidate != nil) }
   func stop(_ s: String) {
-    timer?.cancel()
-    timer = nil
+    stall?.cancel()
+    stall = nil
     camera.stop()
     candidate?.close()
     active?.close()
     active = nil
     candidate = nil
     lastSequence = 0
-    receiptID = 0
     paused = false
-    idleSince = 0
     update(s)
   }
   func fail(_ r: Path, _ reason: String) {
     guard candidate === r || active === r else { return }
-    retry(r)
+    if r.mode.usb { failedUSB.insert(r.usbID) }
+    if let ep = r.endpoint, nearby.contains(ep) { attempted.insert(ep) }
+    work.async { [weak self] in self?.reconcile() }
     if candidate === r {
       if r.waiting != nil {
         camera.stop()
-        if let a = active {
+        if active != nil {
           do {
             try camera.start()
-            a.ack = false
-            a.lastFrame = now()
-            lastArrival = now()
-            receiptID = 0
           } catch {
             stop(error.localizedDescription)
             return
@@ -90,7 +89,10 @@ final class Session {
       }
       candidate = nil
       r.close()
-      active?.ack = false
+      if let a = active {
+        a.link?.send(Packet(kind: "commit", id: a.id))
+        if !paused { armStall() }
+      }
       if active == nil || (policy != .auto && active?.mode.usb != r.mode.usb) {
         stop(reason)
       } else {
@@ -100,10 +102,10 @@ final class Session {
       active = nil
       r.close()
       if candidate == nil {
-        if watchdog != nil && policy == .auto && r.mode.usb {
+        if discovery != nil && policy == .auto && r.mode.usb {
           // Do not reset the CMIO sink while falling back to nearby.
           lastSequence = 0
-          nextAttempt = 0
+
           update("近接に切替中")
         } else {
           stop(reason)
@@ -116,8 +118,9 @@ final class Session {
   func prepare(_ m: Mode) {
     guard candidate == nil, active?.mode != m else { return }
 
-    idleSince = 0
     let r = Path(m)
+    r.usbID = udid
+    if !m.usb { r.endpoint = nearby.subtracting(attempted).first }
     candidate = r
     update("準備中　" + m.label)
     do {
@@ -125,12 +128,9 @@ final class Session {
       if avatar == nil { avatar = try Avatar() }
       try camera.start()
       r.usbID = udid
-      if timer == nil {
-        let t = DispatchSource.makeTimerSource(queue: work)
-        timer = t
-        t.schedule(deadline: .now(), repeating: .milliseconds(15))
-        t.setEventHandler { [weak self] in self?.poll() }
-        t.resume()
+      work.asyncAfter(deadline: .now() + (m.usb ? 3 : 5)) { [weak self, weak r] in
+        guard let self, let r, self.candidate === r else { return }
+        self.fail(r, "切替タイムアウト")
       }
       if m.usb {
         let p = Process()
@@ -151,26 +151,11 @@ final class Session {
           self.connect(r, .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: local)!))
         }
       } else {
-        let p = NWParameters.tcp
-        p.includePeerToPeer = true
-        p.requiredInterfaceType = .wifi
-        let browser = NWBrowser(for: .bonjour(type: service, domain: nil), using: p)
-        r.browser = browser
-        browser.browseResultsChangedHandler = { [weak self, weak r] results, _ in
-          guard let self, let r, self.candidate === r else { return }
-          r.options = results.map { $0.endpoint }.filter { !Enrollment.pairing($0) }
-          self.attempt(r)
-        }
-        browser.start(queue: work)
+        guard let ep = r.endpoint else { throw Failure("接続待ち") }
+        r.endpoint = ep
+        connect(r, ep)
       }
     } catch { fail(r, error.localizedDescription) }
-  }
-  func attempt(_ r: Path) {
-    guard r === candidate, r.link == nil,
-      let ep = r.options.first(where: { !r.attempted.contains($0) })
-    else { return }
-    r.attempted.insert(ep)
-    connect(r, ep)
   }
   func connect(_ r: Path, _ endpoint: NWEndpoint) {
     let p = Pair.parameters(code, !r.mode.usb)
@@ -188,78 +173,64 @@ final class Session {
     }
     l.closed = { [weak self, weak r, weak l] s in
       guard let self, let r, r.link === l else { return }
-      if r === self.candidate, !r.mode.usb, r.waiting == nil, !r.drawing, r.hold == 0 {
-        r.latest = nil
-        r.link = nil
-        self.attempt(r)
-      } else {
-        self.fail(r, s)
-      }
+      self.fail(r, s)
     }
     work.asyncAfter(deadline: .now() + 1.5) { [weak l, weak r] in
       if let r, let l, r.link === l, l.c.state != .ready, !r.mode.usb { l.close("接続先を変更") }
     }
-    l.packet = { [weak self, weak r] p in if let r { self?.receive(p, r) } }
+    l.packet = { [weak self, weak r] p in
+      guard let self, let r else { return }
+      if r === self.active && p.kind == "frame" {
+        self.frameCount += 1
+        if now() - self.lastWall >= 1 {
+          self.report(p, r)
+          self.frameCount = 0
+        }
+      }
+      self.receive(p, r)
+    }
     l.start()
   }
-  func poll() {
-    let t = now()
+  func syncDemand() {
     if let r = candidate {
-      if r.idleStart && r.ack {
-        commit(r)
-      } else if let w = r.waiting {
-        if camera.ack >= w {
-          if r.ack {
-            commit(r)
-          } else if t - r.since > 0.6 {
-            fail(r, "確定応答なし")
-          } else if t - r.lastCommit >= 0.1 {
-            r.lastCommit = t
-            r.link?.send(Packet(kind: "commit", id: r.id))
-          }
-        } else if t - r.since > 0.22 {
-          fail(r, "拡張から応答がありません")
-        }
-      } else if t - r.started > (r.mode.usb ? 3 : 5) {
-        fail(r, active == nil ? "iPhoneの接続待ち" : "切替タイムアウト")
+      if camera.idle && !r.idleStart, r.link?.c.state == .ready {
+        r.idleStart = true
+        r.link?.send(Packet(kind: "pause"))
+        r.link?.send(Packet(kind: "commit", id: r.id))
       }
+      return
     }
-    if t - lastPing > 0.5 {
-      lastPing = t
-      if let a = active, candidate == nil {
-        if camera.idle {
-          if idleSince == 0 { idleSince = t }
-          if !paused, t - idleSince >= 2 {
-            paused = true
-            a.link?.send(Packet(kind: "pause"))
-            update("カメラの使用待ち")
-          }
-        } else {
-          idleSince = 0
-          if paused {
-            paused = false
-            a.link?.send(Packet(kind: "resume"))
-            lastArrival = t
-            a.lastFrame = t
-            update("配信中")
-          }
-        }
-        if !paused {
-          let stamp = camera.ack
-          if stamp > receiptID {
-            receiptID = stamp
-            lastArrival = t
-          }
-          if t - a.lastFrame > 3 || t - lastArrival > 3 {
-            fail(a, "映像またはカメラ拡張からの応答が途切れました")
-            return
-          }
-        }
+    guard let a = active else { return }
+    let idle = camera.idle
+    guard paused != idle else { return }
+    paused = idle
+    a.link?.send(Packet(kind: idle ? "pause" : "resume"))
+    if idle {
+      stall?.cancel()
+      stall = nil
+    } else {
+      armStall()
+    }
+    update(idle ? "カメラの使用待ち" : "配信中")
+  }
+  func armStall() {
+    if stall == nil {
+      let deadline = DispatchSource.makeTimerSource(queue: work)
+      deadline.setEventHandler { [weak self] in
+        guard let self, let a = self.active, !self.paused, self.candidate == nil else { return }
+        self.fail(a, "映像またはカメラ拡張からの応答が途切れました")
       }
-      for r in [active, candidate].compactMap({ $0 }) where r.link?.c.state == .ready {
-        r.link?.send(
-          Packet(kind: r === active && !r.ack ? "commit" : "ping", id: r.id, seq: UInt64(t * 1000)))
-      }
+      stall = deadline
+      deadline.resume()
+    }
+    stall?.schedule(deadline: .now() + 3)
+  }
+  func received() {
+    if let r = candidate, let w = r.waiting, !r.commitSent, camera.ack >= w {
+      r.commitSent = true
+      r.link?.send(Packet(kind: "commit", id: r.id))
+    } else if active != nil && !paused {
+      armStall()
     }
   }
   func commit(_ r: Path) {
@@ -267,13 +238,13 @@ final class Session {
     let old = active
     active = r
     paused = r.idleStart
-    failures = 0
-    nextAttempt = 0
+    attempted.removeAll()
     candidate = nil
     lastSequence = r.sequence
-    lastArrival = now()
     r.waiting = nil
     old?.close()
+    if !paused { armStall() }
+    reconcile()
     update(paused ? "カメラの使用待ち" : "配信中")
   }
   func receive(_ p: Packet, _ r: Path) {
@@ -283,10 +254,6 @@ final class Session {
       return
     }
     guard p.id == r.id else { return }
-    if p.kind == "pong", r === active {
-      report(p, r)
-      return
-    }
     if p.kind == "ready", r === candidate, r.idleStart {
       r.link?.send(Packet(kind: "commit", id: r.id))
       return
@@ -298,7 +265,7 @@ final class Session {
       return
     }
     if p.kind == "ack" {
-      r.ack = true
+      if r === candidate && (r.idleStart || r.commitSent) { commit(r) }
       return
     }
     if p.kind == "error" {
@@ -306,7 +273,6 @@ final class Session {
       return
     }
     guard p.kind == "frame", p.seq > r.sequence, !paused || r === candidate else { return }
-    r.lastFrame = now()
     if candidate?.waiting != nil { return }
     if r.drawing {
       r.latest = p
@@ -351,8 +317,6 @@ final class Session {
       r.sequence = n
       if r === candidate {
         r.waiting = stamp
-        r.since = now()
-        r.lastCommit = 0
       } else {
         lastSequence = n
       }
@@ -479,6 +443,7 @@ final class LaunchDelegate: NSObject, NSApplicationDelegate {
             ForEach(Route.allCases, id: \.self) { r in Text(r.rawValue).tag(r) }
           }.pickerStyle(.segmented)
           if state.enabled {
+            Button("再接続") { state.change(state.route, state.phone) }
             Button("停止") { state.stop() }
           } else {
             Button("自動接続を再開") { state.start() }

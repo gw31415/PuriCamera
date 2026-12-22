@@ -82,7 +82,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       params.allowLocalEndpointReuse = true
       let l = try NWListener(using: params, on: port)
       listener = l
-      l.service = NWListener.Service(type: service)
+      l.service = NWListener.Service(name: "PuriPhone-" + UUID().uuidString, type: service)
       l.stateUpdateHandler = { [weak self, weak l] s in
         guard let self, let l, self.listener === l else { return }
         if case .failed(let e) = s { self.stop(e.localizedDescription) }
@@ -95,11 +95,6 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.accept(c)
       }
       l.start(queue: work)
-      let t = DispatchSource.makeTimerSource(queue: work)
-      tick = t
-      t.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
-      t.setEventHandler { [weak self] in self?.frame() }
-      t.resume()
       status("Macからの接続待ち")
     } catch { stop(error.localizedDescription) }
   }
@@ -108,6 +103,11 @@ final class Tracker: NSObject, ARSessionDelegate {
     guard wanted != streaming else { return }
     streaming = wanted
     if wanted {
+      let t = DispatchSource.makeTimerSource(queue: work)
+      tick = t
+      t.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
+      t.setEventHandler { [weak self] in self?.frame() }
+      t.resume()
       beginMotion()
       ar.delegateQueue = work
       ar.delegate = self
@@ -116,6 +116,8 @@ final class Tracker: NSObject, ARSessionDelegate {
       ar.run(config, options: [.resetTracking, .removeExistingAnchors])
       status("顔追跡中")
     } else {
+      tick?.cancel()
+      tick = nil
       generation += 1
       motion.stopDeviceMotionUpdates()
       ar.pause()
@@ -151,12 +153,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     link.packet = { [weak self, weak link] p in
       guard let self, let link else { return }
       if p.kind == "policy", self.committed == id, let route = p.policy { self.preference(route) }
-      if p.kind == "ping" {
-        link.send(
-          Packet(
-            kind: "pong", id: p.id, seq: p.seq, heat: ProcessInfo.processInfo.thermalState.rawValue)
-        )
-      } else if p.kind == "pause" {
+      if p.kind == "pause" {
         self.paused.insert(id)
         self.syncCamera()
       } else if p.kind == "resume" {
@@ -267,7 +264,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       stop("端末が高温です")
       return
     }
-    for l in Array(peers.values) where now() - l.last > 6 { l.close() }
+
     if encoding && now() - began > 1 {
       encoding = false
       engine = VideoEngine()

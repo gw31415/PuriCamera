@@ -12,7 +12,7 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
   var latest: CVPixelBuffer?
   var stamp = CMTime.invalid
   var pending = false
-  let timer = DispatchSource.makeTimerSource(queue: serial)
+  var timer: DispatchSourceTimer?
   var slate: CVPixelBuffer?
   func setup() throws {
     input.owner = self
@@ -29,6 +29,18 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
         repeating: 0xff17_2435, count: CVPixelBufferGetBytesPerRow(slate) * 720 / 4)
       CVPixelBufferUnlockBaseAddress(slate, [])
     }
+  }
+  func outputChanged() {
+    if output.users == 0 {
+      timer?.cancel()
+      timer = nil
+      latest = nil
+      stamp = .invalid
+      return
+    }
+    guard timer == nil else { return }
+    let timer = DispatchSource.makeTimerSource(queue: serial)
+    self.timer = timer
     timer.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
     timer.setEventHandler { [weak self] in self?.tick() }
     timer.resume()
@@ -169,6 +181,7 @@ final class Stream: NSObject, CMIOExtensionStreamSource {
   }
   func changed() {
     if !sink {
+      owner?.outputChanged()
       owner?.input.stream.notifyPropertiesChanged([
         demand: CMIOExtensionPropertyState(value: String(users) as NSString)
       ])
