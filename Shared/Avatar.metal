@@ -9,5 +9,5 @@ constexpr sampler sm(filter::linear,address::clamp_to_edge);
 float4 c=tex.sample(sm,v.uv);
 float a=opt.x;
 if(opt.y!=0){float m=mask.read(uint2(v.p.xy)).a;a*=opt.y>0?m:1-m;}
-return c*a;
+return float4(c.rgb*c.a,c.a)*a;
 }

@@ -1,6 +1,7 @@
 import CoreMediaIO
 import Foundation
 import Security
+import os
 
 let serial = DispatchQueue(label: "dev.amas.camera.output", qos: .userInteractive)
 final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDeviceSource {
@@ -60,7 +61,9 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
         }
       }
     }
-    if stamp.isValid, (t - stamp).seconds > 0.25 { latest = nil }
+    // Reject stale arrivals above, but keep showing the last good avatar during jitter.
+    // Closing the sink calls reset() immediately. A stalled client times out separately.
+    if stamp.isValid, (t - stamp).seconds > 3.0 { latest = nil }
     guard output.users > 0, let image = latest ?? slate, let frame = sample(image, t) else {
       return
     }
@@ -144,17 +147,23 @@ final class Stream: NSObject, CMIOExtensionStreamSource {
   func setStreamProperties(_ properties: CMIOExtensionStreamProperties) throws {}
   func authorizedToStartStream(for c: CMIOExtensionClient) -> Bool {
     if !sink { return true }
-    guard client == nil || client?.clientID == c.clientID, c.signingID == "dev.amas.PuriCamera.macOS"
-    else { return false }
+    let logger = Logger(subsystem: "dev.amas.PuriCamera.macOS.Camera", category: "auth")
+    let id = c.signingID ?? ""
+    guard client == nil || client?.clientID == c.clientID else { return false }
     var code: SecCode?
     var req: SecRequirement?
     let rule =
-      "anchor apple generic and identifier \"dev.amas.PuriCamera.macOS\" and certificate leaf[subject.OU] = \"P5X9736J6B\""
-    guard
-      SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: c.pid] as CFDictionary, [], &code)
-        == 0, let code, SecRequirementCreateWithString(rule as CFString, [], &req) == 0, let req,
-      SecCodeCheckValidity(code, [], req) == 0
-    else { return false }
+      #"anchor apple generic and identifier "dev.amas.PuriCamera.macOS" and certificate leaf[subject.OU] = "P5X9736J6B""#
+    let status = SecCodeCopyGuestWithAttributes(
+      nil,
+      [kSecGuestAttributePid: NSNumber(value: c.pid), kSecGuestAttributeDynamicCode: true]
+        as CFDictionary, [], &code)
+    let parsed = SecRequirementCreateWithString(rule as CFString, [], &req)
+    let valid = code.flatMap { guest in req.map { SecCodeCheckValidity(guest, [], $0) } } ?? -1
+    logger.notice(
+      "PuriAuth id=\(id,privacy:.public) pid=\(c.pid) lookup=\(status) parse=\(parsed) check=\(valid)"
+    )
+    guard status == 0 && parsed == 0 && valid == 0 else { return false }
     client = c
     return true
   }

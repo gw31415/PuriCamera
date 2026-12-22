@@ -1,6 +1,7 @@
 import CoreVideo
 import Network
 import SwiftUI
+import os
 
 extension Mode {
   var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "近接") }
@@ -321,6 +322,7 @@ final class Session {
   }
 }
 final class HostState: ObservableObject {
+  static let shared = HostState()
   let engine = Session(), activation = Activation()
   @Published var mode = Mode()
   @Published var current: Mode?
@@ -331,10 +333,13 @@ final class HostState: ObservableObject {
   @Published var udid = ""
   init() {
     engine.metrics = { [weak self] text in DispatchQueue.main.async { self?.stats = text } }
-    activation.note = { [weak self] s in self?.message = s; NSLog("Puri status %@", s) }
+    activation.note = { [weak self] s in
+      self?.message = s
+      Logger().notice("Puri status \(s,privacy:.public)")
+    }
     engine.signal = { [weak self] s, m, b in
       DispatchQueue.main.async {
-        NSLog("Puri status %@", s)
+        Logger().notice("Puri status \(s,privacy:.public)")
         self?.message = s
         if self?.current != m { self?.stats = "" }
         self?.current = m
@@ -362,15 +367,23 @@ final class HostState: ObservableObject {
 final class LaunchDelegate: NSObject, NSApplicationDelegate {
   let activation = Activation()
   func applicationDidFinishLaunching(_ notification: Notification) {
+    if CommandLine.arguments.contains("--connect-nearby") {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+        let s = HostState.shared
+        if !s.busy && s.current == nil && !s.code.isEmpty {
+          s.apply(Mode(phone: CommandLine.arguments.contains("--render-phone")))
+        }
+      }
+    }
     if CommandLine.arguments.contains("--activate-camera") {
-      activation.note = { NSLog("Puri status %@", $0) }
+      activation.note = { Logger().notice("Puri status \($0,privacy:.public)") }
       activation.install()
     }
   }
 }
 @main struct HostApp: App {
   @NSApplicationDelegateAdaptor(LaunchDelegate.self) var delegate
-  @StateObject var state = HostState()
+  @StateObject var state = HostState.shared
   var body: some Scene {
     MenuBarExtra("PuriCamera", systemImage: state.current == nil ? "video" : "video.fill") {
       VStack(alignment: .leading, spacing: 14) {

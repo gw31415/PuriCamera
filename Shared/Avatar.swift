@@ -73,7 +73,7 @@ final class Avatar {
     base = Array(UnsafeBufferPointer(start: csmGetParameterDefaultValues(p), count: count))
     for i in 0..<Int(csmGetPartCount(p)) {
       let id = String(cString: csmGetPartIds(p)[i]!)
-      if id == "PartArmB" { csmGetPartOpacities(p)[i] = 0 }
+      if id == "PartArmB" || id == "PartSketch" || id == "PartBackground" { csmGetPartOpacities(p)[i] = 0 }
       if id == "PartArmA" { csmGetPartOpacities(p)[i] = 1 }
     }
     var canvas = csmVector2()
@@ -81,7 +81,7 @@ final class Avatar {
     var ppu: Float = 0
     csmReadCanvasInfo(p, &canvas, &origin, &ppu)
     guard canvas.Y > 0, ppu > 0 else { throw Failure("モデル寸法が不正です") }
-    let y: Float = 4.4 * ppu / canvas.Y
+    let y: Float = 5.6 * ppu / canvas.Y
     scale = SIMD4(y * 9 / 16, y, 0, 0.94 - origin.Y * y / ppu)
   }
   func pose(_ values: [String: Float]) -> [Float] {

@@ -25,3 +25,17 @@ Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMeta
 - iPhoneが最終パラメータを決定する。描画をMacにするとパラメータだけを転送し、iPhoneにするとVideoToolboxのH.264を転送する。フレームを独立して捨てられるよう毎フレームIDR、目標8Mbps。JSONのBase64分も帯域を消費する。
 - 設計書の相互証明書方式をKeychainに保存するランダム128ビット鍵のTLS-PSKに変更。経路ごとに制御とデータを同じ長さ付きTCP接続で運ぶ。輻輳時の制御遅延は要実測。切替は新旧接続を並行稼働し、拡張が返す受理PTSとiPhoneのAckで確定する。永続的なSQLite台帳は使わず、接続UUID、拡張の世代、ホスト時刻と短い保持期限で古い画像を除く。両経路切断後は再接続操作が必要。
 - 署名済みMacアプリからのCMIO sinkに限定し、sourceは固定UUIDで出力する。ヘルパーのUSB互換性、CMIOクライアントの署名照合、拡張登録、TLS接続、映像品質、負荷と切替時間は実機確認まで未確定。
+
+## 実機での映像確認
+
+Mac版の起動元は /Applications/PuriCamera.app を使う。初回はメニューバーでカメラ拡張を有効化し、macOS側でも許可する。QuickTime Playerの「新規ムービー収録」でPuriCameraを選ぶと録画せずに確認できる。
+
+仮想カメラのフレームを集計するには、プロジェクト直下で次を実行する。PuriCameraのUUIDだけを対象にしており、画像ファイルは保存しない。色数で待機画面とモデルを区別するため、顔の追跡精度は別途目視する。
+
+```sh
+mkdir -p .build
+xcrun swiftc -O IPC/Video.swift Tools/CameraProbe/main.swift -o .build/watch
+.build/watch 30
+```
+
+短い通信途絶中は拡張が最大3秒間、直前の有効な映像を保持する。停止や送信元終了では保持を解除する。受信時点で既に250ms以上古い入力は採用しない。
