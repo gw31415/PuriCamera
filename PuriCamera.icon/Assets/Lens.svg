@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs><linearGradient id="iris" x1=".25" y1="0" x2=".7" y2="1"><stop stop-color="#3025A3"/><stop offset=".58" stop-color="#5545F4"/><stop offset="1" stop-color="#188EEB"/></linearGradient></defs>
+<circle cx="512" cy="534" r="226" fill="#B9CDFF"/>
+<circle cx="512" cy="534" r="210" fill="url(#iris)"/>
+<circle cx="773" cy="396" r="27" fill="#FF517A"/>
+</svg>
