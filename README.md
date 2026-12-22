@@ -1,4 +1,4 @@
-# Live2D Camera
+# PuriCamera
 
 個人開発用。TrueDepth対応iPhoneのARKit顔追跡から、MacのCore Media I/Oカメラへ720p/30fpsのアバター映像を送る。実写・マイク音声は転送しない。Macのアプリはメニューバーに常駐する。
 
@@ -8,14 +8,14 @@ Xcode 27.2、XcodeGen、iOS 17.4以上、macOS 14.4以上。Apple SiliconとMeta
 
 - Scripts/build で署名なしビルド。
 - Scripts/signed-build で開発署名付きビルド。必要時のみ -allowProvisioningUpdates を渡す。別チームならproject.ymlのTeam、App Group、Bundle IDとCamera/main.swiftの署名要件、Host/CameraOut.swiftの拡張IDを合わせる。
-- Xcodeで開く場合は xcodegen generate 後に Live2DCamera.xcodeproj を開く。ビルドスクリプトはテスト、インストール、起動を行わない。
+- Xcodeで開く場合は xcodegen generate 後に PuriCamera.xcodeproj を開く。ビルドスクリプトはテスト、インストール、起動を行わない。
 - USB利用にはHomebrew版libusbmuxdに含まれる /opt/homebrew/bin/iproxy を使う。
 
 ## 後日の実機確認手順（未実施）
 
-1. Live2DPhoneを実機にインストール。Live2DMac.appをApplicationsに配置して起動し、メニューからカメラ拡張を有効化する。システム設定で許可する。署名とTeamの一致が必要。
+1. PuriCameraPhoneを実機にインストール。PuriCamera.appをApplicationsに配置して起動し、メニューからカメラ拡張を有効化する。システム設定で許可する。署名とTeamの一致が必要。
 2. iPhoneで追跡を開始。正面を向き、必要に応じて正面を再設定する。iPhoneのコードをMacへ入力する。コードは共有秘密なので第三者に渡さない。コード再発行後は新しいコードで追跡を開始し、Macにも入力し直す。
-3. Macで接続し会議アプリからLive2D Cameraを選ぶ。USBはデータ対応ケーブルと信頼済みMacを使う。複数の端末がある場合は接続前にUDIDを指定する。近接はWi-Fi LANまたはピア間Wi-Fiを許容する。
+3. Macで接続し会議アプリからPuriCameraを選ぶ。USBはデータ対応ケーブルと信頼済みMacを使う。複数の端末がある場合は接続前にUDIDを指定する。近接はWi-Fi LANまたはピア間Wi-Fiを許容する。
 4. Mac描画・近接から順にiPhone描画・近接、iPhone描画・USB、Mac描画・USBへ変更し、逆順も確認する。アプリでの再選択、映像の向き、マスク、口・左右の目、揺れ、暗転、切替時間を記録する。
 5. カメラ利用者0、複数利用者、切替中の抜線、端末ロック、追跡喪失、Macアプリ終了を確認する。高負荷時は両方式のCPU、GPU、発熱、遅延を比較する。メニューの往復時間は通信の指標で、撮影から表示までの遅延は別に測る。
 

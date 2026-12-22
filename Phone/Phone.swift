@@ -307,7 +307,7 @@ final class PhoneState: ObservableObject {
             }
             Button("コードを更新") { state.code = Pair.generate() }.disabled(state.running)
           }
-        }.navigationTitle("Live2D Camera")
+        }.navigationTitle("PuriCamera")
       }
       .onChange(of: phase) { _, p in if p == .background { state.stop() } }
       .onChange(of: state.running) { _, v in UIApplication.shared.isIdleTimerDisabled = v }

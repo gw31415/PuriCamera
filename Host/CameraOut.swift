@@ -6,7 +6,7 @@ final class Activation: NSObject, OSSystemExtensionRequestDelegate {
   var note: (String) -> Void = { _ in }
   func install() {
     let r = OSSystemExtensionRequest.activationRequest(
-      forExtensionWithIdentifier: "dev.amas.Live2DMac.Camera", queue: .main)
+      forExtensionWithIdentifier: "dev.amas.PuriCamera.macOS.Camera", queue: .main)
     r.delegate = self
     OSSystemExtensionManager.shared.submitRequest(r)
   }
@@ -69,7 +69,7 @@ final class CameraOut {
         return
       }
     }
-    throw Failure("Live2D Cameraの入力を開けません。拡張の許可と署名を確認してください")
+    throw Failure("PuriCameraの入力を開けません。拡張の許可と署名を確認してください")
   }
   func send(_ image: CVPixelBuffer) -> Int64? {
     guard let queue, CMSimpleQueueGetCount(queue) == 0 else { return nil }

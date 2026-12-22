@@ -3,14 +3,14 @@ import Foundation
 import Network
 import Security
 
-let work = DispatchQueue(label: "dev.amas.live.session", qos: .userInitiated)
-let port: NWEndpoint.Port = 49721
-let service = "_l2dcam._tcp"
+let work = DispatchQueue(label: "dev.amas.PuriCamera.session", qos: .userInitiated)
+let port: NWEndpoint.Port = 49722
+let service = "_puricamera._tcp"
 func now() -> Double { ProcessInfo.processInfo.systemUptime }
 enum Pair {
   static let query: [String: Any] = [
     kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: "peer",
-    kSecAttrService as String: "dev.amas.live2d.v1",
+    kSecAttrService as String: "dev.amas.PuriCamera.v1",
   ]
   static func load() -> String {
     var q = query

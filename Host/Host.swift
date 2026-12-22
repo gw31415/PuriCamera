@@ -114,7 +114,7 @@ final class Session {
         let local = UInt16.random(in: 50000...62000)
         p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/iproxy")
         p.arguments =
-          ["-l", "-s", "127.0.0.1"] + (udid.isEmpty ? [] : ["-u", udid]) + ["\(local):49721"]
+          ["-l", "-s", "127.0.0.1"] + (udid.isEmpty ? [] : ["-u", udid]) + ["\(local):49722"]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try p.run()
@@ -361,9 +361,9 @@ final class HostState: ObservableObject {
 @main struct HostApp: App {
   @StateObject var state = HostState()
   var body: some Scene {
-    MenuBarExtra("Live2D Camera", systemImage: state.current == nil ? "video" : "video.fill") {
+    MenuBarExtra("PuriCamera", systemImage: state.current == nil ? "video" : "video.fill") {
       VStack(alignment: .leading, spacing: 14) {
-        Text("Live2D Camera").font(.title2.bold())
+        Text("PuriCamera").font(.title2.bold())
         Text(state.current?.label ?? "未接続").font(.headline)
         if !state.stats.isEmpty { Text(state.stats).font(.caption.monospacedDigit()) }
         Text(state.message).foregroundStyle(.secondary)

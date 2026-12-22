@@ -17,13 +17,13 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>CMIOExtension</key>
 	<dict>
 		<key>CMIOExtensionMachServiceName</key>
-		<string>P5X9736J6B.dev.amas.Live2DCamera</string>
+		<string>P5X9736J6B.dev.amas.PuriCamera.shared</string>
 	</dict>
 	<key>NSSystemExtensionUsageDescription</key>
-	<string>Live2D Camera</string>
+	<string>PuriCamera</string>
 </dict>
 </plist>

@@ -1,7 +1,7 @@
 import CoreMediaIO
 import Foundation
 
-let cameraID = UUID(uuidString: "4D4E3091-595D-4434-A0E2-70D5D49E127D")!
+let cameraID = UUID(uuidString: "6D7CB7EA-6247-4FBD-977D-6DA1A2DA9687")!
 let duration = CMTime(value: 1, timescale: 30)
 func hostClock() -> CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
 func sample(_ image: CVPixelBuffer, _ pts: CMTime) -> CMSampleBuffer? {

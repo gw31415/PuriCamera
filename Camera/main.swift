@@ -6,7 +6,7 @@ let serial = DispatchQueue(label: "dev.amas.camera.output", qos: .userInteractiv
 final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDeviceSource {
   lazy var provider = CMIOExtensionProvider(source: self, clientQueue: serial)
   lazy var device = CMIOExtensionDevice(
-    localizedName: "Live2D Camera", deviceID: cameraID, legacyDeviceID: nil, source: self)
+    localizedName: "PuriCamera", deviceID: cameraID, legacyDeviceID: nil, source: self)
   let input = Stream(true), output = Stream(false)
   var latest: CVPixelBuffer?
   var stamp = CMTime.invalid
@@ -80,7 +80,7 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
     -> CMIOExtensionDeviceProperties
   {
     let p = CMIOExtensionDeviceProperties(dictionary: [:])
-    p.model = "Live2D Camera"
+    p.model = "PuriCamera"
     p.transportType = 0x7669_7274
     return p
   }
@@ -98,10 +98,10 @@ final class Stream: NSObject, CMIOExtensionStreamSource {
   var client: CMIOExtensionClient?
   init(_ sink: Bool) { self.sink = sink }
   lazy var stream = CMIOExtensionStream(
-    localizedName: sink ? "Avatar Input" : "Live2D Camera",
+    localizedName: sink ? "Avatar Input" : "PuriCamera",
     streamID: UUID(
       uuidString: sink
-        ? "DC21052B-11F9-4B85-B458-9E6CA6C54D10" : "DC21052B-11F9-4B85-B458-9E6CA6C54D11")!,
+        ? "A036D080-6254-485D-AC2C-125BA39292E7" : "CC92208D-756C-4994-B49B-B7C15E3B0D48")!,
     direction: sink ? .sink : .source, clockType: .hostTime, source: self)
   var formats: [CMIOExtensionStreamFormat] {
     var f: CMVideoFormatDescription?
@@ -144,12 +144,12 @@ final class Stream: NSObject, CMIOExtensionStreamSource {
   func setStreamProperties(_ properties: CMIOExtensionStreamProperties) throws {}
   func authorizedToStartStream(for c: CMIOExtensionClient) -> Bool {
     if !sink { return true }
-    guard client == nil || client?.clientID == c.clientID, c.signingID == "dev.amas.Live2DMac"
+    guard client == nil || client?.clientID == c.clientID, c.signingID == "dev.amas.PuriCamera.macOS"
     else { return false }
     var code: SecCode?
     var req: SecRequirement?
     let rule =
-      "anchor apple generic and identifier \"dev.amas.Live2DMac\" and certificate leaf[subject.OU] = \"P5X9736J6B\""
+      "anchor apple generic and identifier \"dev.amas.PuriCamera.macOS\" and certificate leaf[subject.OU] = \"P5X9736J6B\""
     guard
       SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: c.pid] as CFDictionary, [], &code)
         == 0, let code, SecRequirementCreateWithString(rule as CFString, [], &req) == 0, let req,
