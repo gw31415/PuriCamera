@@ -158,6 +158,19 @@ final class Studio: ObservableObject {
     publish()
   }
   var file: ModelFile? { files.first { $0.id == current.model } }
+  var previewAvailable: Bool {
+    #if os(iOS)
+      return selected != nil
+    #else
+      return connected
+    #endif
+  }
+  func canPreviewModel(_ id: String) -> Bool {
+    #if os(iOS)
+      if !connected { return true }
+    #endif
+    return peer.contains(id)
+  }
   var selected: ModelFile? { models.first { $0.id == selection.model } }
   func report(_ s: String) {
     DispatchQueue.main.async {
@@ -286,7 +299,7 @@ final class Studio: ObservableObject {
       }
       var next = p
       next.revision = UUID()
-      let recovery = self.send == nil && self.files.contains { $0.id == next.model && $0.bundled }
+      let recovery = self.send == nil && self.files.contains { $0.id == next.model }
       if next.model != self.current.model && !recovery && !self.remoteIDs.contains(next.model) {
         self.report("両端末で同じモデルを登録してから切り替えてください")
         return

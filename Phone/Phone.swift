@@ -81,6 +81,12 @@ final class Tracker: NSObject, ARSessionDelegate {
     engine = VideoEngine()
     encoding = false
   }
+  private var foreground = false
+  func resumeLocal() {
+    foreground = true
+    Studio.shared.demand = { [weak self] _ in self?.syncCamera() }
+    syncCamera()
+  }
   func start(_ code: String) {
     guard listener == nil else { return }
     guard ARFaceTrackingConfiguration.isSupported else {
@@ -93,7 +99,6 @@ final class Tracker: NSObject, ARSessionDelegate {
       pose = try PoseEngine(file)
       avatar = pose?.avatar
       Studio.shared.changed = { [weak self] in self?.switchModel($0) }
-      Studio.shared.demand = { [weak self] _ in self?.syncCamera() }
       let params = Pair.parameters(code, true)
       params.allowLocalEndpointReuse = true
       let l = try NWListener(using: params, on: port)
@@ -101,7 +106,10 @@ final class Tracker: NSObject, ARSessionDelegate {
       l.service = NWListener.Service(name: "PuriPhone-" + UUID().uuidString, type: service)
       l.stateUpdateHandler = { [weak self, weak l] s in
         guard let self, let l, self.listener === l else { return }
-        if case .failed(let e) = s { self.stop(e.localizedDescription) }
+        if case .failed(let e) = s {
+          self.stop(e.localizedDescription)
+          self.syncCamera()
+        }
       }
       l.newConnectionHandler = { [weak self, weak l] c in
         guard let self, let l, self.listener === l else {
@@ -112,15 +120,22 @@ final class Tracker: NSObject, ARSessionDelegate {
       }
       l.start(queue: work)
       status("Macからの接続待ち")
-    } catch { stop(error.localizedDescription) }
+    } catch {
+      stop(error.localizedDescription)
+      syncCamera()
+    }
   }
   func syncCamera() {
     let wanted =
-      listener != nil
+      foreground
       && (calibrationID != nil || Studio.shared.localWatching
-        || Studio.shared.remoteWatching
-        || requests.keys.contains { !paused.contains($0) })
+        || (listener != nil
+          && (Studio.shared.remoteWatching || requests.keys.contains { !paused.contains($0) })))
     guard wanted != streaming else { return }
+    guard !wanted || ARFaceTrackingConfiguration.isSupported else {
+      status("顔追跡が利用できません")
+      return
+    }
     interrupted = false
     hasFace = false
     streaming = wanted
@@ -148,7 +163,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       encoding = false
       face = [:]
       seen = 0
-      if listener != nil { status("Macの外部アプリ待ち") }
+      status(listener == nil ? "単体モード" : committed == nil ? "Macからの接続待ち" : "Macの外部アプリ待ち")
     }
   }
   func accept(_ c: NWConnection) {
@@ -199,6 +214,7 @@ final class Tracker: NSObject, ARSessionDelegate {
             || String(data: p.image ?? Data(), encoding: .utf8)?.split(separator: ",").contains(
               Substring(hash)) == true
         else {
+          self.status("Macと共通のモデルを選択してください")
           link.send(Packet(kind: "mismatch"))
           return
         }
@@ -221,7 +237,11 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
     link.start()
   }
-  func stop(_ reason: String) {
+  func stop(_ reason: String, background: Bool = false) {
+    let wasForeground = foreground
+    // Link closure callbacks reconcile tracking while we tear down the session.
+    foreground = false
+    defer { foreground = wasForeground && !background }
     listener?.cancel()
     listener = nil
     streaming = false
@@ -243,7 +263,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     pose = nil
     Studio.shared.attach(nil)
     Studio.shared.changed = nil
-    Studio.shared.demand = nil
+    if background { Studio.shared.demand = nil }
     calibrationID = nil
     calibrationState(nil)
     calibrate()
@@ -258,7 +278,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     Studio.shared.send?(Packet(kind: "centerStatus", seq: text == nil ? 0 : text == "再試行" ? 2 : 1))
   }
   func requestCalibration() {
-    guard listener != nil, calibrationID == nil else { return }
+    guard foreground, calibrationID == nil else { return }
     let id = UUID()
     calibrationID = id
     candidate = nil
@@ -364,7 +384,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       encoding = false
       engine = VideoEngine()
     }
-    guard streaming, let avatar, let pose else {
+    guard streaming else {
       if engine.used {
         engine = VideoEngine()
         encoding = false
@@ -378,7 +398,9 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
     let raw = fresh ? face : [:]
     Studio.shared.sample(raw)
-    guard requests.keys.contains(where: { !paused.contains($0) }) else { return }
+    guard let avatar, let pose, requests.keys.contains(where: { !paused.contains($0) }) else {
+      return
+    }
     let values = pose.values(raw, Studio.shared.current)
     seq += 1
     let n = seq
@@ -445,8 +467,9 @@ final class PhoneState: ObservableObject {
   @Published var registering = false
   func activate() {
     foreground = true
-    guard !registering, enabled, !code.isEmpty, !running else { return }
     let t = tracker
+    work.async { t.resumeLocal() }
+    guard !registering, enabled, !code.isEmpty, !running else { return }
     let k = code
     work.async { t.start(k) }
   }
@@ -464,7 +487,7 @@ final class PhoneState: ObservableObject {
     let t = tracker
     work.async { t.request(next, route: r) }
   }
-  @Published var message = "停止中"
+  @Published var message = "単体モード"
   @Published var running = false
   @Published var tracking = false
   @Published var calibration: String?
@@ -506,9 +529,9 @@ final class PhoneState: ObservableObject {
       }
     }
   }
-  func stop() {
+  func stop(background: Bool = false) {
     let t = tracker
-    work.async { t.stop("停止中") }
+    work.async { t.stop(background ? "停止中" : "単体モード", background: background) }
   }
 }
 @main struct PhoneApp: App {
@@ -522,16 +545,19 @@ final class PhoneState: ObservableObject {
           if p == .background {
             state.foreground = false
             state.flow.cancel()
-            state.stop()
+            state.stop(background: true)
           }
         }
-        .onChange(of: state.running) { _, v in UIApplication.shared.isIdleTimerDisabled = v }
+        .onChange(of: state.running || state.tracking) { _, v in
+          UIApplication.shared.isIdleTimerDisabled = v
+        }
     }
   }
 }
 struct Dashboard: View {
   @ObservedObject var state: PhoneState
   @ObservedObject var studio = Studio.shared
+  @State private var previewIdentity = UUID()
   @State private var expanded = false
   @State private var page: Page?
   var pairing: some View {
@@ -564,12 +590,12 @@ struct Dashboard: View {
         }.accessibilityLabel("設定")
       }
       Spacer(minLength: 0)
-      if state.code.isEmpty || state.registering {
+      if state.registering {
         Image(systemName: "macbook.and.iphone").font(.system(size: 54)).foregroundStyle(.blue)
         Text("Macとペアリング").font(.title2.bold())
         pairing.padding()
       } else {
-        InlineModel(covered: page != nil).frame(maxHeight: expanded ? 300 : 428)
+        InlineModel(covered: page != nil).id(previewIdentity).frame(maxHeight: expanded ? 300 : 428)
       }
       Spacer(minLength: 0)
       HStack {
@@ -583,34 +609,39 @@ struct Dashboard: View {
   }
   var controls: some View {
     VStack(spacing: 14) {
-      DisclosureGroup(isExpanded: $expanded) {
-        VStack(spacing: 14) {
-          RoutePicker(
-            route: Binding(
-              get: { state.route }, set: { state.choose($0, phone: state.mode?.phone ?? false) }),
-            phone: Binding(
-              get: { state.mode?.phone ?? false }, set: { state.choose(state.route, phone: $0) })
-          ).disabled(state.mode == nil)
-        }.padding(.top, 12)
-      } label: {
-        HStack {
-          Label("配信設定", systemImage: "slider.horizontal.3").font(.subheadline.bold())
-          Spacer()
-          if let m = state.mode { Text(m.label).font(.caption).foregroundStyle(.secondary) }
+      if state.mode != nil {
+        DisclosureGroup(isExpanded: $expanded) {
+          VStack(spacing: 14) {
+            RoutePicker(
+              route: Binding(
+                get: { state.route }, set: { state.choose($0, phone: state.mode?.phone ?? false) }),
+              phone: Binding(
+                get: { state.mode?.phone ?? false }, set: { state.choose(state.route, phone: $0) })
+            ).disabled(state.mode == nil)
+          }.padding(.top, 12)
+        } label: {
+          HStack {
+            Label("配信設定", systemImage: "slider.horizontal.3").font(.subheadline.bold())
+            Spacer()
+            if let m = state.mode { Text(m.label).font(.caption).foregroundStyle(.secondary) }
+          }
         }
       }
       HStack {
-        if state.running {
-          Button {
-            let t = state.tracker
-            work.async { t.requestCalibration() }
-          } label: {
-            Label(state.calibration ?? "正面を再設定", systemImage: "faceid").frame(
-              maxWidth: .infinity)
-          }.buttonStyle(.borderedProminent).disabled(state.calibration == "正面を確認中")
+        Button {
+          let t = state.tracker
+          work.async { t.requestCalibration() }
+        } label: {
+          Label(state.calibration ?? "正面を再設定", systemImage: "faceid").frame(
+            maxWidth: .infinity)
+        }.buttonStyle(.borderedProminent).disabled(state.calibration == "正面を確認中")
+        if state.code.isEmpty {
+          Button("ペアリング", systemImage: "link") { page = .settings }.buttonStyle(.bordered)
+        } else if state.running {
           Button("停止", systemImage: "stop.fill", role: .destructive) {
             state.enabled = false
             state.stop()
+            previewIdentity = UUID()
           }.buttonStyle(.bordered)
         } else {
           Button("自動接続を再開", systemImage: "power") {
@@ -629,7 +660,7 @@ struct Dashboard: View {
       let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
       layout {
         home
-        if !state.code.isEmpty && !state.registering {
+        if !state.registering {
           if wide {
             ScrollView { controls.padding(.vertical) }.frame(width: min(376, g.size.width * 0.49))
           } else {
@@ -651,7 +682,7 @@ struct Dashboard: View {
               Section("Live2D") {
                 ForEach([Page.face, .parameters, .models]) { q in
                   NavigationLink {
-                    CommonPage(page: q).navigationTitle(q.rawValue)
+                    PhoneSettingsPage(page: q).navigationTitle(q.rawValue)
                   } label: {
                     Label(q.rawValue, systemImage: q.icon)
                   }
@@ -660,12 +691,55 @@ struct Dashboard: View {
               Section("Macとのペアリング") { pairing }
             }
           } else {
-            CommonPage(page: p)
+            PhoneSettingsPage(page: p)
           }
         }.navigationTitle(p.rawValue).navigationBarTitleDisplayMode(.inline).toolbar {
           ToolbarItem(placement: .confirmationAction) { Button("閉じる") { page = nil } }
         }
       }.modifier(StudioAlert())
     }.onChange(of: state.registering) { _, v in if v { page = nil } }
+  }
+}
+
+private struct PhoneSettingsPage: View {
+  let page: Page
+  @Environment(\.scenePhase) private var phase
+  @ObservedObject private var studio = Studio.shared
+  @State private var token = UUID()
+  @State private var visible = false
+  private var active: Bool {
+    visible && phase == .active && studio.editorOwner == nil
+      && (page == .face || page == .parameters)
+  }
+  private func sync() { studio.watch(token, active ? studio.selection : nil) }
+  var body: some View {
+    Group {
+      if page == .face || page == .parameters {
+        GeometryReader { g in
+          let wide = g.size.width > g.size.height
+          let layout =
+            wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+          layout {
+            Monitor().frame(
+              maxWidth: wide ? g.size.width * 0.44 : .infinity,
+              maxHeight: wide ? .infinity : min(g.size.height * 0.32, 230)
+            ).padding(12)
+            CommonPage(page: page)
+          }
+        }
+      } else {
+        CommonPage(page: page)
+      }
+    }
+    .onAppear {
+      visible = true
+      sync()
+    }
+    .onDisappear {
+      visible = false
+      studio.watch(token, nil)
+    }
+    .onChange(of: active) { _, _ in sync() }
+    .onChange(of: studio.selection) { _, _ in if active { sync() } }
   }
 }

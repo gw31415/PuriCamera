@@ -110,7 +110,7 @@ struct InlineModel: View {
   var covered = false
   var compact = false
 
-  private var available: Bool { studio.connected && studio.editorOwner == nil && !covered }
+  private var available: Bool { studio.previewAvailable && studio.editorOwner == nil && !covered }
   private var showing: Bool { playing && available && visible && previewVisible(phase) }
   private func sync() {
     #if os(macOS)
@@ -160,9 +160,9 @@ struct InlineModel: View {
             if studio.selection.model == item.id {
               Label(item.name, systemImage: "checkmark")
             } else {
-              Text(studio.peer.contains(item.id) ? item.name : item.name + "（未同期）")
+              Text(studio.canPreviewModel(item.id) ? item.name : item.name + "（未同期）")
             }
-          }.disabled(studio.selection.model == item.id || !studio.peer.contains(item.id))
+          }.disabled(studio.selection.model == item.id || !studio.canPreviewModel(item.id))
         }
       } label: {
         HStack(spacing: 5) {
@@ -170,7 +170,7 @@ struct InlineModel: View {
           Image(systemName: "chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(
             .secondary)
         }.font(compact ? .headline : .title2.bold()).foregroundStyle(.primary)
-      }.menuIndicator(.hidden).disabled(!studio.connected || studio.pending)
+      }.menuIndicator(.hidden).disabled(!studio.previewAvailable || studio.pending)
         #if os(macOS)
           .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
         #endif
@@ -231,7 +231,9 @@ struct InlineModel: View {
       sync()
     }
     .onChange(of: showing) { _, _ in sync() }
-    .onChange(of: studio.connected) { _, connected in if !connected { playing = false } }
+    #if os(macOS)
+      .onChange(of: studio.connected) { _, connected in if !connected { playing = false } }
+    #endif
     .onChange(of: studio.selection) { _, _ in if showing { sync() } }
     #if os(macOS)
       .background(
@@ -352,7 +354,7 @@ struct Editor: View {
       FloatingPreview.shared.edit(
         token, stale ? nil : before || !valid ? start : draft, key: key, reveal: reveal)
     #else
-      guard previewVisible(phase), !stale, studio.connected else {
+      guard studio.editorOwner == token, previewVisible(phase), !stale else {
         studio.watch(token, nil)
         return
       }
@@ -361,7 +363,7 @@ struct Editor: View {
   }
   var preview: some View {
     VStack(spacing: 8) {
-      if studio.connected && !stale {
+      if studio.previewAvailable && !stale {
         #if os(macOS)
           HStack {
             Button("プレビューを表示", systemImage: "macwindow") { refresh(reveal: true) }
@@ -486,7 +488,7 @@ struct Editor: View {
             }
           } else {
             VStack(spacing: 0) {
-              preview.frame(maxHeight: min(geo.size.height * 0.38, 260)).padding(.horizontal)
+              preview.frame(height: min(geo.size.height * 0.38, 260)).padding(.horizontal)
                 .padding(
                   .top)
               form
@@ -674,7 +676,7 @@ struct ModelsView: View {
         ForEach(studio.models) { model in
           let match = studio.peer.contains(model.id)
           #if os(iOS)
-            let canChoose = match || (!studio.connected && model.bundled)
+            let canChoose = studio.canPreviewModel(model.id)
           #else
             let canChoose = match
           #endif
