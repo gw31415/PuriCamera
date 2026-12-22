@@ -4,23 +4,41 @@
   },
   "groups": [
     {
-      "name": "Camera",
+      "name": "Face",
       "layers": [
         {
           "image-name": "Face.svg",
           "name": "Face",
-          "glass": false
-        },
+          "glass": true
+        }
+      ],
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.18
+      }
+    },
+    {
+      "name": "Camera",
+      "layers": [
         {
           "image-name": "Camera.svg",
           "name": "Camera",
-          "glass": false
+          "glass": true
         }
       ],
-      "specular": false,
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.36
+      },
       "shadow": {
-        "kind": "none",
-        "opacity": 0
+        "kind": "neutral",
+        "opacity": 0.32
       }
     }
   ],
