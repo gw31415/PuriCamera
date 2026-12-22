@@ -8,20 +8,41 @@ final class Tracker: NSObject, ARSessionDelegate {
   private let motion = CMMotionManager()
   private var rotation = RotationFilter()
   var mounted: (String) -> Void = { _ in }
-  private var viewOrientation: UIInterfaceOrientation {
-    switch rotation.mount {
-    case .portrait: return .portrait
-    case .upsideDown: return .portraitUpsideDown
-    case .leftEdgeDown: return .landscapeRight
-    case .rightEdgeDown: return .landscapeLeft
+  private let sensorQueue: OperationQueue = {
+    let q = OperationQueue()
+    q.maxConcurrentOperationCount = 1
+    q.qualityOfService = .userInitiated
+    return q
+  }()
+  private var generation = 0
+  private var motionStart = 0.0
+  private var lastLabel = 0.0
+  private func beginMotion() {
+    generation += 1
+    let token = generation
+    rotation = RotationFilter()
+    lastLabel = 0
+    motionStart = now()
+    mounted("取得中")
+    guard motion.isDeviceMotionAvailable else {
+      mounted("センサー利用不可")
+      return
     }
-  }
-  private func trackRotation() {
-    guard let sample = motion.deviceMotion else { return }
-    let g = sample.gravity
-    if rotation.update(x: g.x, y: g.y, time: sample.timestamp) {
-      calibrate()
-      mounted(rotation.mount.rawValue)
+    motion.deviceMotionUpdateInterval = 0.01
+    motion.startDeviceMotionUpdates(to: sensorQueue) { [weak self] data, _ in
+      guard let data else { return }
+      let g = data.gravity
+      let rate = data.rotationRate.z
+      let t = data.timestamp
+      work.async { [weak self] in
+        guard let self, self.generation == token else { return }
+        self.rotation.update(x: g.x, y: g.y, rate: rate, time: t)
+        if t - self.lastLabel >= 0.15 {
+          self.lastLabel = t
+          let degrees = self.rotation.angle.remainder(dividingBy: 2 * .pi) * 180 / .pi
+          self.mounted(String(format: "%.0f°", degrees) + (self.rotation.gyroOnly ? " · ジャイロ" : ""))
+        }
+      }
     }
   }
   var listener: NWListener?
@@ -70,8 +91,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.accept(c)
       }
       l.start(queue: work)
-      motion.deviceMotionUpdateInterval = 1.0 / 30
-      motion.startDeviceMotionUpdates()
+      beginMotion()
       ar.delegateQueue = work
       ar.delegate = self
       let config = ARFaceTrackingConfiguration()
@@ -134,6 +154,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     listener = nil
     tick?.cancel()
     tick = nil
+    generation += 1
     motion.stopDeviceMotionUpdates()
     ar.pause()
     ar.delegate = nil
@@ -157,11 +178,21 @@ final class Tracker: NSObject, ARSessionDelegate {
     stop(error.localizedDescription)
   }
   func sessionWasInterrupted(_ session: ARSession) { stop("中断されました。再開してください") }
-  func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
-    guard let a = anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked,
-      let cam = session.currentFrame?.camera
+  func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    guard listener != nil, let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first,
+      a.isTracked
     else { return }
-    let orientation = simd_quatf(cam.viewMatrix(for: viewOrientation) * a.transform)
+    let cam = frame.camera
+    let portrait = cam.viewMatrix(for: .portrait)
+    let quarter = simd_quatf(cam.viewMatrix(for: .landscapeRight) * portrait.inverse)
+    let roll = rotation.angle(at: frame.timestamp)
+    if roll == nil && motion.isDeviceMotionActive && samples == 0
+      && frame.timestamp - motionStart < 0.5
+    {
+      return
+    }
+    let orientation = RotationFilter.corrected(
+      simd_quatf(portrait * a.transform), quarterTurn: quarter, roll: roll ?? 0)
     if samples < 30 {
       samples += 1
       neutral = simd_slerp(neutral ?? orientation, orientation, 1 / samples)
@@ -186,7 +217,6 @@ final class Tracker: NSObject, ARSessionDelegate {
     seen = now()
   }
   func frame() {
-    trackRotation()
     let heat = ProcessInfo.processInfo.thermalState
     if heat == .critical {
       stop("端末が高温です")
@@ -273,7 +303,7 @@ final class PhoneState: ObservableObject {
   @Published var code = Pair.load()
   @Published var message = "停止中"
   @Published var running = false
-  @Published var mount = Mount.portrait.rawValue
+  @Published var mount = "取得中"
   @Published var mode: Mode?
   let tracker = Tracker()
   init() {

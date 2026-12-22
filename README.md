@@ -39,3 +39,15 @@ xcrun swiftc -O IPC/Video.swift Tools/CameraProbe/main.swift -o .build/watch
 ```
 
 短い通信途絶中は拡張が最大3秒間、直前の有効な映像を保持する。停止や送信元終了では保持を解除する。受信時点で既に250ms以上古い入力は採用しない。
+
+## iPhoneの回転補正（Build 7以降）
+
+端末の画面内の回転を重力の投影とジャイロで連続推定する。顔の撮影時刻に合わせて角度を補間し、端末の回転を除いた姿勢に対して正面の基準を適用する。配信中に端末を回しても正面基準は変えない。追跡開始時と「正面を再設定」の直後は30サンプルの間、正面を向く。
+
+画面が水平に近いときはジャイロで相対変化を追う。水平のまま開始した場合は絶対角を特定できないため、一度端末を立ててから寝かせる。長時間水平のままだと誤差が蓄積しうる。画面を起こすと重力基準に滑らかに復帰する。
+
+```sh
+mkdir -p .build
+xcrun swiftc Phone/Rotation.swift Tools/RotationCheck/main.swift -o .build/rotation-check
+.build/rotation-check
+```
