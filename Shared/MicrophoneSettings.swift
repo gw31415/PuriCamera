@@ -17,10 +17,6 @@ final class MicrophoneModel: ObservableObject {
     status.preferences = preferences
     work.async { Microphone.shared.setPreferences(preferences) }
   }
-  func trial(_ on: Bool) {
-    status.trial = on
-    work.async { Microphone.shared.setTrial(on) }
-  }
   func retry() { work.async { Microphone.shared.refresh() } }
 }
 
@@ -104,7 +100,7 @@ struct MicrophoneSettings: View {
         }
       } else {
         Section {
-          Text("入力元はiPhoneのPuriCameraで選びます。Macのマイクを使うには、下の「この端末のマイクを使う」をオンにし、iPhoneで入力方式を「Mac」または「自動」にしてください。")
+          Text("入力元はiPhoneのPuriCameraで選びます。Macのマイクを使うには、下の「プレビュー・配信でこのマイクを使う」をオンにし、iPhoneで入力方式を「Mac」または「自動」にしてください。")
             .font(.callout)
         } header: {
           Text("音声の入力元")
@@ -119,14 +115,11 @@ struct MicrophoneSettings: View {
         } else {
           device("iPhoneとの接続", model.status.connected, model.status.connected ? "接続中" : "未接続")
         }
-        Toggle(
-          "音声を試す・学習する",
-          isOn: Binding(get: { model.status.trial }, set: { model.trial($0) }))
-        Button("マイクを再確認") { model.retry() }
+        if !model.status.localAvailable {
+          Button("マイクを再確認") { model.retry() }
+        }
       } header: {
-        Text("現在の状態")
-      } footer: {
-        Text("画面を閉じるとマイクのテストは終了します。母音を学習するには、この端末のマイクを選んでください。")
+        Text("プレビュー・配信の入力状況")
       }
       AudioDeviceSettings()
       if linksToExpression {
@@ -138,6 +131,8 @@ struct MicrophoneSettings: View {
       }
     }
     .formStyle(.grouped)
-    .onDisappear { model.trial(false) }
+    // The Form can recycle individual sections as the user scrolls.
+    .onAppear { AudioDeviceModel.shared.appear() }
+    .onDisappear { AudioDeviceModel.shared.endTest() }
   }
 }

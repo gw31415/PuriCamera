@@ -94,15 +94,18 @@ private func channelName(_ id: String) -> String {
 
 /// Menus over the channel dictionary, by kind and then group.
 private struct ChannelMenu: View {
+  var excluding: Set<String> = []
   let choose: (ExpressionChannel) -> Void
   var body: some View {
     ForEach(ExpressionChannel.Kind.allCases, id: \.self) { kind in
-      let channels = ExpressionChannel.all.filter { $0.kind == kind }
-      Menu(LocalizedStringKey(kind.rawValue)) {
-        ForEach(Array(Set(channels.map(\.group))).sorted(), id: \.self) { group in
-          Section(group) {
-            ForEach(channels.filter { $0.group == group }) { c in
-              Button(c.name) { choose(c) }
+      let channels = ExpressionChannel.all.filter { $0.kind == kind && !excluding.contains($0.id) }
+      if !channels.isEmpty {
+        Menu(LocalizedStringKey(kind.rawValue)) {
+          ForEach(Array(Set(channels.map(\.group))).sorted(), id: \.self) { group in
+            Section(group) {
+              ForEach(channels.filter { $0.group == group }) { c in
+                Button(c.name) { choose(c) }
+              }
             }
           }
         }
@@ -315,8 +318,10 @@ struct ExpressionPage: View {
         #else
           Button("プレビューを表示", systemImage: "macwindow") { refresh(reveal: true) }
         #endif
-        Toggle("適用前と比較", isOn: $before).toggleStyle(.button).disabled(stale)
-        Text(stale ? "適用済みの最新設定を表示中" : before ? "適用前を表示中" : "自分だけのプレビュー")
+        if store.dirty && !stale && valid {
+          Toggle("適用前と比較", isOn: $before).toggleStyle(.button)
+        }
+        Text(stale ? "適用済みの最新設定を表示中" : before || !valid ? "適用前を表示中" : "自分だけのプレビュー")
           .font(.caption).foregroundStyle(.secondary)
       } else {
         Label("接続すると動きを確認できます", systemImage: "info.circle").font(.callout)
@@ -335,7 +340,14 @@ struct ExpressionPage: View {
 
   private var actions: some View {
     VStack(spacing: 8) {
-      if !valid { Text("赤字の項目を確認してください").font(.caption).foregroundStyle(.red) }
+      Group {
+        if studio.pending { Text("設定の反映を待っています") }
+        else if stale { Text("「設定の競合」で変更を確認するか、下書きを破棄してください") }
+        else if !valid { Text("赤字の項目を確認してください").foregroundStyle(.red) }
+        else if !store.dirty { Text("未適用の変更はありません") }
+        else if !canEdit { Text("下書きは残ります。iPhoneに接続すると適用できます。") }
+        else { Text("下書きに未適用の変更があります") }
+      }.font(.caption)
       let layout =
         scrollingActions ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout())
       layout {
@@ -390,8 +402,10 @@ struct ExpressionPage: View {
         changes("下書きの変更", merge.mine)
         changes("編集中に変更された設定", merge.theirs)
         if !merge.conflicts.isEmpty { changes("両方で変更（下書きを優先）", merge.conflicts) }
+        Button("最新の設定に下書きの変更を重ねる") { store.rebase(studio.selection) }
+      } else {
+        Text("最新の設定に変更を重ねられません。下書きを破棄すると最新の設定に戻ります。")
       }
-      Button("最新の設定に下書きの変更を重ねる") { store.rebase(studio.selection) }.disabled(merge == nil)
     }
   }
 
@@ -467,8 +481,10 @@ struct ExpressionPage: View {
   }
 
   private var mapping: some View {
-    Section {
-      ForEach(Array(Set(rules.wrappedValue.map(\.output))).sorted(), id: \.self) { output in
+    let outputs = Set(rules.wrappedValue.map(\.output))
+    let unused = parameters.filter { !outputs.contains($0.id) }
+    return Section {
+      ForEach(outputs.sorted(), id: \.self) { output in
         let parameter = parameters.first { $0.id == output }
         DisclosureGroup(parameter.map { $0.name + "（" + output + "）" } ?? output) {
           ForEach(rules.wrappedValue.filter { $0.output == output }) { item in
@@ -485,15 +501,21 @@ struct ExpressionPage: View {
           Button("入力を追加", systemImage: "plus") { add(output) }
         }
       }
-      Menu("出力パラメータを追加", systemImage: "plus") {
-        ForEach(Array(Set(parameters.map(\.group))).sorted(), id: \.self) { group in
-          Menu(group) {
-            ForEach(parameters.filter { $0.group == group }) { p in
-              Button(p.name + "（" + p.id + "）") { add(p.id) }
+      if parameters.isEmpty {
+        Text("モデルのパラメータを取得すると出力を追加できます。")
+      } else if unused.isEmpty {
+        Text("すべての出力に割り当てがあります。入力は各出力を開いて追加できます。")
+      } else {
+        Menu("出力パラメータを追加", systemImage: "plus") {
+          ForEach(Array(Set(unused.map(\.group))).sorted(), id: \.self) { group in
+            Menu(group) {
+              ForEach(unused.filter { $0.group == group }) { p in
+                Button(p.name + "（" + p.id + "）") { add(p.id) }
+              }
             }
           }
         }
-      }.disabled(parameters.isEmpty)
+      }
     } header: {
       Text("モデル別の割り当て ・ " + (file?.name ?? ""))
     } footer: {
@@ -547,16 +569,21 @@ struct ExpressionPage: View {
       ForEach(keys, id: \.self) { key in
         DisclosureGroup(channelName(key)) {
           ActionPicker(title: "表情・モーション", selection: action(key), actions: available)
-          Button("削除", role: .destructive) { settings.wrappedValue.actions[key] = nil }
+          Text("「なし」を選ぶとこの入力を削除します。").font(.caption)
         }
       }
-      Menu("入力を追加", systemImage: "plus") {
-        ChannelMenu { c in
-          if settings.wrappedValue.actions[c.id] == nil, let first = available.first {
-            settings.wrappedValue.actions[c.id] = first
+      let used = Set(settings.wrappedValue.actions.keys)
+      if let first = available.first {
+        if ExpressionChannel.all.contains(where: { !used.contains($0.id) }) {
+          Menu("入力を追加", systemImage: "plus") {
+            ChannelMenu(excluding: used) { c in settings.wrappedValue.actions[c.id] = first }
           }
+        } else {
+          Text("すべての入力を追加済みです。")
         }
-      }.disabled(available.isEmpty)
+      } else {
+        Text("表情・モーションのあるモデルを選ぶと入力を追加できます。")
+      }
     }
   }
 
@@ -572,11 +599,13 @@ struct ExpressionPage: View {
           (c?.low ?? -1)...(c?.high ?? 1))
         Button("この補正を削除", role: .destructive) { settings.wrappedValue.neutral[key] = nil }
       }
-      Menu("補正を追加", systemImage: "plus") {
-        ChannelMenu { c in
-          // The value is subtracted from the input, so zero changes nothing yet.
-          if settings.wrappedValue.neutral[c.id] == nil { settings.wrappedValue.neutral[c.id] = 0 }
+      let used = Set(settings.wrappedValue.neutral.keys)
+      if ExpressionChannel.all.contains(where: { !used.contains($0.id) }) {
+        Menu("補正を追加", systemImage: "plus") {
+          ChannelMenu(excluding: used) { c in settings.wrappedValue.neutral[c.id] = 0 }
         }
+      } else {
+        Text("すべての入力に補正を追加済みです。")
       }
     }
   }

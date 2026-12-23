@@ -56,6 +56,11 @@ struct AdaptationSettings: View {
     private var phone: some View {
       let s = model.state
       return Section {
+        if !store.loaded {
+          ProgressView("校正設定を読み込み中")
+        } else if !s.calibrated {
+          Text("中立を収録して「校正を適用」を押すと、個人校正がオンになります。")
+        }
         Toggle(
           "個人校正を使う",
           isOn: $store.device.enabled
@@ -97,20 +102,21 @@ struct AdaptationSettings: View {
                 .monospacedDigit()
             }
           }
-          Button("適用") { model.calibration { $0.accept() } }.disabled(s.capturing != nil)
-          Button("取り消す", role: .cancel) { model.run { $0.cancel() } }
+          Text("画面を離れると未適用の収録は消えます。「変更を適用」では収録は保存されません。").font(.callout)
+          Button("校正を適用") { model.calibration { $0.accept() } }.disabled(s.capturing != nil)
+          Button("未適用の収録をすべて破棄", role: .destructive) { model.run { $0.cancel() } }
         }
-        if s.canUndo { Button("直前の適用を元に戻す") { model.calibration { $0.undo() } } }
+        if s.canUndo { Button("直前の校正を元に戻す") { model.calibration { $0.undo() } } }
         if s.calibrated || s.canUndo {
           Button("校正を削除", role: .destructive) { confirmingDelete = true }
-            .confirmationDialog("現在の校正と以前の校正を削除しますか？", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            .confirmationDialog("現在と以前の校正、未適用の収録をすべて削除しますか？", isPresented: $confirmingDelete, titleVisibility: .visible) {
               Button("削除", role: .destructive) { model.calibration { $0.delete() } }
             }
         }
       } header: {
         Text("個人校正")
       } footer: {
-        Text("オン・オフと強さは「変更を適用」で保存します。収録した校正は「適用」で確定します。まず普段の表情を「中立」として収録し、必要な動きを追加してください。「収録」を押したら、約1秒経ってから表情を保ってください。適用するまで配信は変わりません。適用すると以前の校正を置き換えます。保存するのは統計値だけで、このiPhoneの外へは送りません。頭の向きと視線は変更しません。")
+        Text("オン・オフと強さは「変更を適用」で保存します。「校正を適用」で収録を確定し、個人校正をオンにします。まず普段の表情を「中立」として収録し、必要な動きを追加してください。「収録」を押したら、約1秒経ってから表情を保ってください。適用するまで配信は変わりません。適用すると以前の校正を置き換えます。保存するのは統計値だけで、このiPhoneの外へは送りません。頭の向きと視線は変更しません。")
       }
     }
   #endif

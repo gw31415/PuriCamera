@@ -69,6 +69,9 @@ final class Inference {
     init(_ provider: InferenceProvider) { self.provider = provider }
   }
 
+  // A short visual confirmation only. Never extend the life of a pose or audio frame.
+  var onFeedback: ((Set<InferenceFeature>) -> Void)? { didSet { onFeedback?(feedback) } }
+  private(set) var feedback: Set<InferenceFeature> = []
   var onStatus: (([InferenceFeature: String]) -> Void)? { didSet { onStatus?(status) } }
   private(set) var status: [InferenceFeature: String] = [:]
   var options: InferenceOptions {
@@ -356,8 +359,8 @@ final class Inference {
         wrote = true
       }
     }
+    if wrote { slot.lastApplied = now }
     if feature == .voiceShape {
-      if wrote { slot.lastApplied = now }
       let mic = input.audioSource == "mac" ? "Mac" : "iPhone"
       let reason: String
       if scale == 0 { reason = "強さが0%です" }
@@ -399,6 +402,16 @@ final class Inference {
         : !permitted(slot) ? "接続先が対応していないため停止中"
         : hot ? "発熱のため停止中"
         : clock() < slot.cooldownUntil || slot.stalled ? "処理の遅れのため一時停止中" : note
+    }
+    let recent = Set(slots.compactMap { feature, slot -> InferenceFeature? in
+      guard options[feature].enabled, options[feature].strength > 0,
+        let last = slot.lastApplied, let time = history?.time, time >= last,
+        time - last < 4_000_000 else { return nil }
+      return feature
+    })
+    if recent != feedback {
+      feedback = recent
+      onFeedback?(recent)
     }
     guard next != status else { return }
     status = next

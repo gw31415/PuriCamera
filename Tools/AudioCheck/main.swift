@@ -608,6 +608,17 @@ do {
   check(AudioCapture.canLearn(learner), "learning runs on the active mic")
   learner.consent = false
   check(!AudioCapture.canLearn(learner), "learning needs consent")
+  learner.testing = true
+  check(AudioCapture.canLearn(learner), "testing lets an active granted mic learn without consent")
+  learner.active = false
+  check(!AudioCapture.canLearn(learner), "testing cannot learn on an inactive mic")
+  // Otherwise fully usable, so only consent can hold it back.
+  learner.active = true
+  learner.input = AudioInput(id: "x", name: "内蔵マイク")
+  check(AudioCapture.availability(learner, hold: nil) == (false, "この端末のマイクはオフです"), "testing never makes a usable mic available without consent")
+  check(!learner.canPublishFeatures, "local-only test never publishes audio features")
+  learner.consent = true
+  check(AudioCapture.availability(learner, hold: nil) == (true, "内蔵マイクを使用できます"), "testing does not hide a consented mic")
   var s = AudioCaptureState()
   check(AudioCapture.availability(s, hold: nil) == (false, "この端末のマイクはオフです"), "reason: off")
   s.consent = true

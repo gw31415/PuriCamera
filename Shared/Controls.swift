@@ -129,28 +129,30 @@ struct InlineModel: View {
       .overlay(Circle().strokeBorder(.white, lineWidth: compact ? 2 : 3))
       .compositingGroup()
       .shadow(color: .blue.opacity(0.14), radius: 10, y: 4)
-      .overlay {
-        if available {
-          GeometryReader { g in
-            let side = min(g.size.width, g.size.height)
-            let diameter = min(48, side * 0.29)
-            let center = side * 0.84
-            ZStack {
-              Circle().fill(Color.accentColor.gradient)
-              Image(systemName: showing ? "pause.fill" : "play.fill")
-                .font(.system(size: diameter * 0.4, weight: .semibold))
-                .foregroundStyle(.white)
-                .offset(x: showing ? 0 : diameter * 0.025)
+      #if os(iOS)
+        .overlay {
+          if available {
+            GeometryReader { g in
+              let side = min(g.size.width, g.size.height)
+              let diameter = min(48, side * 0.29)
+              let center = side * 0.84
+              ZStack {
+                Circle().fill(Color.accentColor.gradient)
+                Image(systemName: showing ? "pause.fill" : "play.fill")
+                  .font(.system(size: diameter * 0.4, weight: .semibold))
+                  .foregroundStyle(.white)
+                  .offset(x: showing ? 0 : diameter * 0.025)
+              }
+              .frame(width: diameter, height: diameter)
+              .overlay(Circle().strokeBorder(.white, lineWidth: diameter * 0.07))
+              .compositingGroup()
+              .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+              .position(x: center, y: center)
+              .accessibilityHidden(true)
             }
-            .frame(width: diameter, height: diameter)
-            .overlay(Circle().strokeBorder(.white, lineWidth: diameter * 0.07))
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
-            .position(x: center, y: center)
-            .accessibilityHidden(true)
           }
         }
-      }
+      #endif
   }
   private var caption: some View {
     VStack(spacing: compact ? 10 : 6) {
@@ -184,7 +186,7 @@ struct InlineModel: View {
         } label: {
           Label(
             showing ? "プレビューを停止" : "ライブプレビュー",
-            systemImage: showing ? "pause.circle.fill" : "video.fill"
+            systemImage: showing ? "pause.circle.fill" : "play.circle.fill"
           )
           .foregroundStyle(.blue).font(.subheadline.weight(.medium))
         }.buttonStyle(.plain)
@@ -202,15 +204,6 @@ struct InlineModel: View {
           } label: {
             avatar.frame(width: 148, height: 148).contentShape(Circle())
           }.buttonStyle(.plain).accessibilityLabel("プレビューウインドウを開閉").help("プレビューウインドウを開閉")
-            .overlay(alignment: .bottomTrailing) {
-              if available {
-                Button {
-                  playing.toggle()
-                } label: {
-                  Color.clear.frame(width: 48, height: 48).contentShape(Circle())
-                }.buttonStyle(.plain).accessibilityLabel(showing ? "プレビューを停止" : "ライブプレビュー")
-              }
-            }
           caption
         }
       #else
@@ -797,11 +790,6 @@ struct ModelsView: View {
             }
           }
         }
-      }
-      Section {
-        NavigationLink("表情の割り当てと自動最適化") { ExpressionPage() }
-      } footer: {
-        Text("使用中のモデルが対象です。")
       }
       Section {
         Button("モデルを追加", systemImage: "plus") { picking = true }.disabled(studio.importing)

@@ -92,6 +92,7 @@ final class Session {
   var paused = false
   var lastSequence: UInt64 = 0
   var signal: (String, Mode?, Bool) -> Void = { _, _, _ in }
+  var retryAvailable: (Bool) -> Void = { _ in }
   var metrics: (String) -> Void = { _ in }
   var frameCount = 0
   var lastWall = now(), lastCPU = clock()
@@ -450,6 +451,7 @@ final class HostState: ObservableObject {
   let flow = Enrollment()
   @Published var current: Mode?
   @Published var busy = false
+  @Published var canRetry = false
   @Published var stats = ""
   @Published var extensionStatus = ""
   @Published var message = "停止中"
@@ -484,6 +486,9 @@ final class HostState: ObservableObject {
       self?.extensionStatus = s
       self?.checkExtension()
       Logger().notice("Puri status \(s,privacy:.public)")
+    }
+    engine.retryAvailable = { [weak self] available in
+      DispatchQueue.main.async { self?.canRetry = available }
     }
     engine.signal = { [weak self] s, m, b in
       DispatchQueue.main.async {
@@ -598,10 +603,12 @@ struct QuickMenu: View {
           phone: Binding(get: { state.phone }, set: { state.change(state.route, $0) }))
         HStack {
           if state.enabled {
-            Button {
-              state.change(state.route, state.phone)
-            } label: {
-              Label("再接続", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+            if state.canRetry && !state.busy {
+              Button {
+                state.change(state.route, state.phone)
+              } label: {
+                Label("接続を再試行", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+              }
             }
             Button(role: .destructive) {
               state.stop()
@@ -615,10 +622,12 @@ struct QuickMenu: View {
       }
       Divider()
       HStack {
-        Button(
-          state.extensionReady ? "カメラ拡張は有効です" : "カメラ拡張を設定",
-          systemImage: state.extensionReady ? "checkmark.circle" : "puzzlepiece.extension"
-        ) { open(.settings) }.foregroundStyle(state.extensionReady ? Color.green : .accentColor)
+        if state.extensionReady {
+          Label("カメラ拡張は有効です", systemImage: "checkmark.circle").foregroundStyle(.green)
+        } else {
+          Button("カメラ拡張を設定", systemImage: "puzzlepiece.extension") { open(.settings) }
+            .foregroundStyle(Color.accentColor)
+        }
         Spacer()
         Button("終了", systemImage: "power") {
           work.sync { state.engine.disable() }

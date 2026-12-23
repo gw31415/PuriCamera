@@ -7,7 +7,6 @@ final class AudioDeviceModel: ObservableObject {
   @Published var state = AudioCaptureState()
   @Published var inputs: [AudioInput] = []
   private var known: AudioInput?
-  private var visible = 0
 
   init() {
     // The shared model lives as long as the process, like the capture it mirrors.
@@ -30,25 +29,25 @@ final class AudioDeviceModel: ObservableObject {
     }
   }
   func appear() {
-    visible += 1
     work.async {
       let inputs = AudioCapture.shared.inputs
       DispatchQueue.main.async { self.inputs = inputs }
       AudioCapture.shared.refresh()
     }
   }
-  /// Leaving the page discards a learning session and any unapplied result. Each section of
-  /// the Group reports separately, so only the last one to leave counts.
-  func disappear() {
-    visible = max(0, visible - 1)
-    if visible == 0 { cancelLearning() }
-  }
   func enable() { work.async { AudioCapture.shared.requestConsent() } }
   func disable() { work.async { AudioCapture.shared.revokeConsent() } }
   func select(_ id: String) { work.async { AudioCapture.shared.selectInput(id) } }
-  func learn() { work.async { AudioCapture.shared.beginLearning() } }
-  func cancelLearning() { work.async { AudioCapture.shared.cancelLearning() } }
-  func applyLearning(_ id: UUID) { work.async { AudioCapture.shared.applyLearning(id) } }
+  func test() { work.async { AudioCapture.shared.startTest(learning: false) } }
+  func endTest() { work.async { AudioCapture.shared.endTest() } }
+  func learn() { work.async { AudioCapture.shared.startTest(learning: true) } }
+  func cancelLearning() { endTest() }
+  func applyLearning(_ id: UUID) {
+    work.async {
+      AudioCapture.shared.applyLearning(id)
+      AudioCapture.shared.endTest()
+    }
+  }
   func restoreLearning() { work.async { AudioCapture.shared.restoreLearning() } }
   func resetLearning() { work.async { AudioCapture.shared.resetLearning() } }
   func openSettings() {
@@ -63,7 +62,7 @@ final class AudioDeviceModel: ObservableObject {
 }
 
 /// Sections for a Form: local microphone consent, input device and per-mic vowel learning.
-/// The toggle is the only control that can show the system permission prompt.
+/// Testing and learning request temporary local access independently of streaming.
 struct AudioDeviceSettings: View {
   @ObservedObject private var model = AudioDeviceModel.shared
   private static let kana = ["無音": "静かにする", "A": "ア", "I": "イ", "U": "ウ", "E": "エ", "O": "オ"]
@@ -82,6 +81,8 @@ struct AudioDeviceSettings: View {
       if model.state.permission == .denied {
         Label("マイクの許可がありません", systemImage: "mic.slash")
         Button("設定アプリを開く") { model.openSettings() }
+      } else if model.state.testing && model.state.active {
+        Text("この端末のマイクを使用中")
       } else if model.state.consent {
         Label(model.state.reason, systemImage: model.state.available ? "mic.fill" : "mic.slash")
           .foregroundStyle(model.state.available ? .primary : .secondary)
@@ -158,7 +159,7 @@ struct AudioDeviceSettings: View {
           Text(model.state.learned == nil ? "未学習" : "完了").foregroundStyle(.secondary)
         }
         Button(model.state.learned == nil ? "学習を開始" : "もう一度学習") { model.learn() }
-          .disabled(!model.state.active)
+          .disabled(model.state.requesting || model.state.permission == .denied)
         if model.state.restorable {
           Button("前の学習状態に戻す") { model.restoreLearning() }
         }
@@ -175,7 +176,8 @@ struct AudioDeviceSettings: View {
   var body: some View {
     Group {
       Section {
-        Toggle("この端末のマイクを使う", isOn: consent).disabled(model.state.requesting)
+        Toggle("プレビュー・配信でこのマイクを使う", isOn: consent)
+          .disabled(model.state.requesting)
         if model.state.requesting {
           HStack {
             ProgressView()
@@ -183,11 +185,18 @@ struct AudioDeviceSettings: View {
           }
         }
         status
-        if model.state.available { meter }
+        if model.state.active { meter }
+        if model.state.learning == nil && model.state.candidate == nil {
+          if model.state.testing {
+            Button("テストを終了") { model.endTest() }
+          } else if !model.state.active && model.state.permission != .denied {
+            Button("このマイクをテスト") { model.test() }.disabled(model.state.requesting)
+          }
+        }
       } header: {
         Text("マイク")
       } footer: {
-        Text("許可した端末のマイクだけを使います。音声は端末内で解析し、保存も送信もしません。")
+        Text("テストと母音の学習では、この端末のマイクが一時的にオンになります。画面を閉じるとテストは終了します。音声そのものは保存も送信もしません。")
       }
       #if os(macOS)
         Section {
@@ -206,7 +215,5 @@ struct AudioDeviceSettings: View {
         Text("最初は静かにしてください。次に、表示された母音を1回ずつ区切って3回発音します。声が安定した部分を自動で切り取ります。「適用」を押すと、音声の特徴を示す統計値だけをこの端末に保存します。")
       }
     }
-    .onAppear { model.appear() }
-    .onDisappear { model.disappear() }
   }
 }

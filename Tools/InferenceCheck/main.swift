@@ -112,7 +112,16 @@ do {
   reason("口を動かして")
   check(run(probe, 1_198_000, ["audio.speech": 0]).isEmpty, "only the label persists")
   reason("直前")
-  run(probe, 1_231_000, ["audio.speech": 0], audio: 2)
+  for n in 1...39 {
+    let outputs = run(probe, 1_165_000 + Int64(n * 100_000), ["audio.speech": 0])
+    check(outputs.isEmpty && probe.feedback.contains(.voiceShape), "stable confirmation without stale motion")
+  }
+  run(probe, 5_165_000, ["audio.speech": 0])
+  check(probe.feedback.isEmpty, "confirmation expires after four seconds")
+  run(probe, 5_198_000, v)
+  check(probe.feedback.contains(.voiceShape), "new confirmation")
+  run(probe, 5_231_000, ["audio.speech": 0], audio: 2)
+  check(probe.feedback.isEmpty, "mic change clears confirmation")
   reason("声を待って")
 }
 

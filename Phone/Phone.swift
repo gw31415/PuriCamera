@@ -363,6 +363,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     // Link closure callbacks reconcile tracking while we tear down the session.
     foreground = false
     // A settings-page trial is demand of its own; no view may get to end it in the background.
+    AudioCapture.shared.endTest()
     Microphone.shared.setTrial(false)
     Microphone.shared.setDemand(false)
     defer { foreground = wasForeground && !background }
@@ -763,7 +764,7 @@ struct Dashboard: View {
                 get: { state.route }, set: { state.choose($0, phone: state.mode?.phone ?? false) }),
               phone: Binding(
                 get: { state.mode?.phone ?? false }, set: { state.choose(state.route, phone: $0) })
-            ).disabled(state.mode == nil)
+            )
             Text("配信するには、Macの通話・配信アプリでカメラに「PuriCamera」を選んでください。")
               .font(.caption).foregroundStyle(.secondary)
           }.padding(.top, 12)
@@ -788,7 +789,7 @@ struct Dashboard: View {
             maxWidth: .infinity)
         }.buttonStyle(.borderedProminent).disabled(state.calibration == "正面を確認中")
         if state.code.isEmpty {
-          Button("ペアリング", systemImage: "link") { page = .settings }.buttonStyle(.bordered)
+          Button("ペアリング", systemImage: "link") { state.flow.begin() }.buttonStyle(.bordered)
         } else if state.running {
           Button("停止", systemImage: "stop.fill", role: .destructive) {
             state.enabled = false
@@ -802,6 +803,9 @@ struct Dashboard: View {
           }.buttonStyle(.borderedProminent)
         }
       }.controlSize(.large)
+      if state.code.isEmpty && !state.flow.note.isEmpty {
+        Text(state.flow.note).font(.caption).foregroundStyle(.secondary)
+      }
       Label("カメラの映像やマイクの音声は送りません", systemImage: "lock").font(.caption2).foregroundStyle(.secondary)
     }.padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 30)).padding(
       .horizontal, 8)

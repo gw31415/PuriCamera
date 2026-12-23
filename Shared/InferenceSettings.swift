@@ -3,12 +3,12 @@ import SwiftUI
 /// Status of applied providers, independent of the editable preview.
 private final class InferenceModel: ObservableObject {
   static let shared = InferenceModel()
-  @Published var status: [InferenceFeature: String] = [:]
+  @Published var recent: Set<InferenceFeature> = []
 
   private init() {
     work.async {
-      Inference.shared.onStatus = { status in
-        DispatchQueue.main.async { self.status = status }
+      Inference.shared.onFeedback = { recent in
+        DispatchQueue.main.async { self.recent = recent }
       }
     }
   }
@@ -21,11 +21,25 @@ struct InferenceSettings: View {
     @ObservedObject private var model = InferenceModel.shared
     @ObservedObject private var mic = MicrophoneModel.shared
 
-    private func detail(_ feature: InferenceFeature) -> String {
-      let note = model.status[feature] ?? "準備中"
-      guard feature == .voiceShape, note != "オフ" else { return note }
-      if mic.status.source == nil { return mic.status.message }
-      return note
+    @ViewBuilder private func confirmation(_ feature: InferenceFeature) -> some View {
+      let voice = feature == .voiceShape
+      let option = store.appliedDevice.inference[feature]
+      let applied = model.recent.contains(feature) && mic.status.source != nil
+      if option != store.device.inference[feature] {
+        Text("「変更を適用」を押すと、配信に反映されます。")
+          .font(.subheadline).foregroundStyle(.secondary)
+      } else if option.strength == 0 || (voice && store.base.expression.lipSync == 0) {
+        Text(option.strength == 0 ? "強さが0%です" : "「口の開きに使う音声の割合」が0%です")
+          .font(.subheadline).foregroundStyle(.secondary)
+      } else {
+        Label {
+          Text(voice ? "声を口の動きに反映" : "表情に演出を反映")
+        } icon: {
+          Image(systemName: applied ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(applied ? Color.green : Color.secondary)
+        }
+        .accessibilityValue(applied ? "直近4秒間に反映あり" : "直近4秒間に反映なし")
+      }
     }
 
     var body: some View {
@@ -71,7 +85,7 @@ struct InferenceSettings: View {
             ).accessibilityLabel(strength)
           }
         }
-        StatusRow("適用中の状態", available ? detail(feature) : "利用不可")
+        if available && option.enabled { confirmation(feature) }
         if feature == .voiceShape {
           NavigationLink("母音を学習（音声）") {
             MicrophoneSettings(linksToExpression: false).navigationTitle("音声")

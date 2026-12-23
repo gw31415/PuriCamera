@@ -30,6 +30,9 @@ struct AudioCandidateState: Equatable {
 
 struct AudioCaptureState: Equatable {
   var consent = false
+  // A local test never changes the saved opt-in or advertises the mic to a peer.
+  var testing = false
+  var canPublishFeatures: Bool { active && consent }
   /// The mic is running for the current demand.
   var active = false
   var permission: AudioPermission = .undetermined
@@ -220,9 +223,9 @@ private struct SamplePointer: @unchecked Sendable {
 /// Local microphone input. Every method runs on `work`; callbacks are delivered there too.
 /// PCM is analysed on this device and never leaves it: only contract values are reported.
 ///
-/// Recording requires all of: demand, the local opt-in and the system permission; learning runs
-/// inside that and never creates demand. Neither setDemand nor refresh ever shows a permission prompt;
-/// only requestConsent, bound to an explicit user action, can.
+/// Streaming requires demand, saved opt-in and system permission. A user-initiated local
+/// test or learning session can use the mic temporarily with system permission. It does
+/// not opt in to streaming. Neither setDemand nor refresh can prompt for permission.
 final class AudioCapture {
   static let shared = AudioCapture()
   var onStopped: (() -> Void)?
@@ -258,6 +261,8 @@ final class AudioCapture {
   private var meterAt = 0.0
   private var hostOffset = 0.0
   private var state = AudioCaptureState()
+  private var pendingLearning = false
+  private var testOnlyPermission = false
   private var availability: (Bool, String)?
   #if os(iOS)
     private var engine: AVAudioEngine?
@@ -298,10 +303,31 @@ final class AudioCapture {
 
   // MARK: Consent. Explicit user actions only.
 
-  /// Shows the system prompt at most once, then records the local opt-in.
-  func requestConsent() {
+  /// A test grants no permission to use the mic for streaming.
+  func startTest(learning: Bool) {
+    guard !state.requesting else { return }
+    state.testing = true
+    pendingLearning = learning
+    state.issue = ""
+    requestConsent(testOnly: true)
+  }
+
+  func endTest() {
+    guard state.testing else { return }
+    pendingLearning = false
+    state.testing = false
+    if testOnlyPermission { state.requesting = false }
+    cancelLearning()
+    reconcile()
+  }
+
+  func requestConsent(testOnly: Bool = false) {
+    testOnlyPermission = testOnly
+    state.permission = Self.permission()
     switch state.permission {
     case .denied:
+      state.testing = false
+      pendingLearning = false
       state.notice = "マイクの許可がありません。設定アプリで許可してください"
       publish()
     case .undetermined:
@@ -318,12 +344,13 @@ final class AudioCapture {
         }
       #endif
     case .granted:
-      UserDefaults.standard.set(true, forKey: consentKey)
+      if !testOnly { UserDefaults.standard.set(true, forKey: consentKey) }
       refresh(retry: true)
     }
   }
   /// Stops capture, discards pending samples and clears the local opt-in.
   func revokeConsent() {
+    endTest()
     UserDefaults.standard.set(false, forKey: consentKey)
     state.requesting = false
     refresh()
@@ -369,7 +396,7 @@ final class AudioCapture {
     return true
   }
   static func canLearn(_ s: AudioCaptureState) -> Bool {
-    s.consent && s.permission == .granted && s.active
+    (s.consent || s.testing) && s.permission == .granted && s.active
   }
   /// Discards unfinished takes and any unapplied result.
   func cancelLearning() {
@@ -381,7 +408,7 @@ final class AudioCapture {
   func applyLearning(_ id: UUID) {
     // A decision about an older result leaves the current one alone.
     guard let pending = candidate, pending.id == id else { return }
-    guard running == generation, state.consent, UserDefaults.standard.bool(forKey: consentKey),
+    guard running == generation, state.testing || (state.consent && UserDefaults.standard.bool(forKey: consentKey)),
       Self.permission() == .granted, currentInput()?.id == state.input?.id
     else { return cancelLearning() }
     if pending.accept(id, input: profileKey, into: store) {
@@ -437,8 +464,12 @@ final class AudioCapture {
     // Revoked while the prompt was open: the late answer must not opt back in.
     guard state.requesting else { return }
     state.requesting = false
-    UserDefaults.standard.set(granted, forKey: consentKey)
-    refresh()
+    if !testOnlyPermission { UserDefaults.standard.set(granted, forKey: consentKey) }
+    if !granted {
+      state.testing = false
+      pendingLearning = false
+    }
+    refresh(retry: true)
   }
 
   private static func permission() -> AudioPermission {
@@ -505,12 +536,24 @@ final class AudioCapture {
 
   private func reconcile() {
     let wanted = Self.wanted(
-      demand: demand, consent: state.consent,
+      demand: demand || state.testing, consent: state.consent || state.testing,
       permission: state.permission, held: interruptionHold != nil || hold != nil, input: state.input != nil)
     if wanted, running == nil {
       start()
     } else if !wanted, running != nil {
       stop()
+    }
+    if pendingLearning && !state.requesting {
+      pendingLearning = false
+      if !beginLearning() {
+        state.issue = hold ?? interruptionHold ?? "マイクを開始できませんでした。入力デバイスを確認してください"
+        endTest()
+        return
+      }
+    }
+    if state.testing && running == nil && !state.requesting {
+      state.testing = false
+      state.notice = hold ?? interruptionHold ?? "マイクを開始できませんでした"
     }
     publish()
   }
@@ -729,7 +772,7 @@ final class AudioCapture {
       budget -= 1
       if pulled.gap {
         extractor?.reset()
-        onFeatures?(micros(pulled.center), [:], 0)
+        if demand && state.canPublishFeatures { onFeatures?(micros(pulled.center), [:], 0) }
         // A callback may have stopped capture; nothing from the old generation follows.
         guard token == generation else { return }
         if learning != nil { calibration.interruptTake() }
@@ -738,7 +781,7 @@ final class AudioCapture {
       let measured = window.withUnsafeBufferPointer { extractor.measure($0.baseAddress!) }
       let frame = extractor.features(measured)
       state.updateMeter(frame.values, at: pulled.center)
-      onFeatures?(micros(pulled.center), frame.values, frame.confidence)
+      if demand && state.canPublishFeatures { onFeatures?(micros(pulled.center), frame.values, frame.confidence) }
       guard token == generation else { return }
       if let l = learning {
         learn(l, measured)

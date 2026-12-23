@@ -65,12 +65,12 @@ struct RigSettings: View {
 
   var body: some View {
     Section {
-      Toggle("モデル別の最適化を使う", isOn: $enabled)
+      Toggle("割り当て候補を表示", isOn: $enabled)
       if enabled { controls }
     } header: {
-      Text("モデルの自動最適化")
+      Text("モデルの割り当て候補")
     } footer: {
-      Text("割り当ての候補をこの端末内で提案します。確認して追加し、「変更を適用」を押すまで配信は変わりません。")
+      Text("候補の表示と判定はこの端末に自動保存されます。確認して追加し、「変更を適用」を押すまで配信は変わりません。")
     }
     .onAppear { review.open(file) }
     .onChange(of: studio.selection) { _, _ in
@@ -95,8 +95,16 @@ struct RigSettings: View {
       if stale {
         Label("割り当てが変わりました。もう一度解析してください。", systemImage: "exclamationmark.triangle")
       }
+      if !stale && !projected.candidates.contains(where: { $0.decision == .confirmed }) {
+        Text("追加する候補の「判定」で「採用」を選んでください。").font(.caption)
+      }
       Button("採用した候補を下書きに追加") {
-        if review.record.apply(to: &profile, model: file.id) { review.record.save(file, .standard) }
+        if review.record.apply(to: &profile, model: file.id) {
+          review.record.save(file, .standard)
+          review.message = ""
+        } else {
+          review.message = "追加できる候補がありません。もう一度解析してください。"
+        }
       }
       .disabled(stale || !projected.candidates.contains { $0.decision == .confirmed })
       if profile.expression.preset == .legacy {
@@ -115,6 +123,7 @@ struct RigSettings: View {
 
   private func delete() {
     review.cancel()
+    review.message = ""
     RigRecord.delete(file, .standard)
     review.record = RigRecord()
   }

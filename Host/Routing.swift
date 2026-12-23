@@ -115,12 +115,21 @@ extension Session {
   func disable() {
     discovery?.cancel()
     discovery = nil
+    retryAvailable(false)
     nearby.removeAll()
     stop("停止中")
     code = ""
   }
   func reconcile() {
     guard discovery != nil else { return }
+    // Reapplying the same preferences only helps if it clears a failed attempt.
+    defer {
+      let usbRetry = policy != .wireless && !failedUSB.isDisjoint(with: connected)
+        && (active?.mode.usb != true || active?.mode.phone != desiredPhone)
+      let wirelessRetry = policy != .wired && !attempted.isDisjoint(with: nearby)
+        && (active == nil || active?.mode.phone != desiredPhone)
+      retryAvailable(usbRetry || wirelessRetry)
+    }
     let available = connected.filter { !failedUSB.contains($0) }
     let wired = policy.useUSB(present: !available.isEmpty, cooling: false)
     if let c = candidate {
