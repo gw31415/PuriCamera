@@ -13,6 +13,8 @@ struct InputFrame {
   var confidence: [String: Float]
   var audioEpoch: UInt64 = 0
   var audioSource: String? = nil
+  /// Per-frame provenance only. The personal calibration stays on the phone.
+  var personalJaw = false
 }
 
 func microseconds(_ seconds: Double) -> Int64 { Int64(seconds * 1e6) }
@@ -70,6 +72,7 @@ struct WireInput: Codable {
   var values, confidence: [Float]
   var audioEpoch: UInt64
   var audioSource: String?
+  var personalJaw: Bool?
 
   /// Far beyond any uptime, and small enough that sums of times cannot overflow.
   private static let timeRange: ClosedRange<Int64> = 0...(1 << 53)
@@ -86,6 +89,7 @@ struct WireInput: Codable {
     self.revision = revision
     audioEpoch = input.audioEpoch
     audioSource = input.audioSource
+    personalJaw = input.personalJaw ? true : nil
     var bits = [UInt8](repeating: 0, count: (table.count + 7) / 8)
     var values = [Float](), confidence = [Float]()
     for (i, id) in table.enumerated() {
@@ -111,7 +115,8 @@ struct WireInput: Codable {
     else { return nil }
     var frame = InputFrame(
       sessionID: source, epoch: epoch, sequence: sequence, captureTime: capture, duration: duration,
-      faceTime: face, values: [:], confidence: [:], audioEpoch: audioEpoch, audioSource: audioSource)
+      faceTime: face, values: [:], confidence: [:], audioEpoch: audioEpoch, audioSource: audioSource,
+      personalJaw: personalJaw == true && face != nil)
     var column = 0
     for (i, id) in table.enumerated() where bits[i / 8] & (1 << (i % 8)) != 0 {
       if let v = validate(id, values[column]), (0...1).contains(confidence[column]) {

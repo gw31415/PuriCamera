@@ -184,7 +184,7 @@ struct ExpressionEngine {
       resume = nil
     }
     if present, reseed || input.faceTime != faceStamp {
-      var measured = Self.synthesize(values, adjustments, gain: s.preset.gain, rounding: rounding)
+      var measured = Self.synthesize(values, adjustments, gain: s.preset.gain, rounding: rounding, personalJaw: input.personalJaw)
       for (id, n) in s.neutral where measured[id] != nil && values[id] == nil && n.isFinite {
         measured[id] = min(1, max(-1, measured[id]! - n))
       }
@@ -452,7 +452,7 @@ struct ExpressionEngine {
   /// that is absent falls back to the v0.1 channel where one exists and is otherwise left
   /// out, so a missing value never reads as zero. Positive X is the person's own left.
   static func synthesize(_ v: [String: Float], _ adjustments: [String: Adjustment], gain: Float,
-                         rounding: Bool) -> [String: Float] {
+                         rounding: Bool, personalJaw: Bool = false) -> [String: Float] {
     let gain = gain.isFinite && gain > 0 ? gain : 1
     let sides: [(s: String, word: String, blink: String, squint: String, wide: String, open: String, out: String,
                  inside: String, up: String, down: String)] = [
@@ -499,7 +499,7 @@ struct ExpressionEngine {
     let close = a("mouthClose")
     if let jaw { m["face.jawOpen"] = unit(jaw) }
     if let close { m["face.lipClose"] = close }
-    if let jaw { m["face.mouthOpen"] = LipSync.lipOpening(jaw: unit(jaw), close: close, input: v) }
+    if let jaw { m["face.mouthOpen"] = LipSync.lipOpening(jaw: unit(jaw), close: close, input: v, personalJaw: personalJaw) }
     if let x = a("jawForward") { m["face.jawForward"] = x }
     let sideways = a("jawLeft").flatMap { x in a("jawRight").map { x - $0 } }
     if let sideways { m["face.jawShift"] = sideways }

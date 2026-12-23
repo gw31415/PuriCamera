@@ -37,8 +37,9 @@ struct AdaptationCalibration: Codable, Equatable {
   /// Corrects the ARKit coefficients and moves the v0.1 channels derived from them by the
   /// same amount, so both evaluation paths see one coherent face. Head pose and gaze are
   /// never written. Invalid or absent coefficients stay as they are.
-  func apply(_ values: inout [String: Float], strength: Float) {
-    guard strength.isFinite, strength > 0 else { return }
+  @discardableResult func apply(_ values: inout [String: Float], strength: Float) -> Bool {
+    guard strength.isFinite, strength > 0 else { return false }
+    var personalJaw = false
     let strength = min(1, strength)
     var delta = [String: Float]()
     for (id, curve) in curves {
@@ -47,6 +48,7 @@ struct AdaptationCalibration: Codable, Equatable {
       var adjusted = curve
       if id == "jawOpen", let downClosed, let pitch = values["ParamAngleY"], pitch.isFinite {
         // Interpolate the resting input, preserving the user's full-open endpoint.
+        personalJaw = pitch < -4
         let fraction = min(1, max(0, (-pitch - 4) / (-downClosed.pitch - 4)))
         let blend = fraction * fraction * (3 - 2 * fraction)
         let ceiling = (curve.peak ?? 1) - AdaptationLimits.span
@@ -71,6 +73,7 @@ struct AdaptationCalibration: Codable, Equatable {
       -2...2)
     shift("ParamBrowLY", d("browInnerUp") - d("browDownLeft"), -1...1)
     shift("ParamBrowRY", d("browInnerUp") - d("browDownRight"), -1...1)
+    return personalJaw
   }
 }
 
@@ -331,7 +334,10 @@ final class Adaptation {
 
   /// Pure evaluation for a local draft. Never advances capture or publishes metrics.
   func correct(_ input: inout InputFrame, enabled: Bool, strength: Float) {
-    if enabled && isFresh(input) { saved.current?.apply(&input.values, strength: strength) }
+    // A draft preview can reuse a live frame after replacing its face with raw values.
+    input.personalJaw = false
+    guard enabled, isFresh(input), let calibration = saved.current else { return }
+    input.personalJaw = calibration.apply(&input.values, strength: strength)
   }
 
   private func observe(_ input: InputFrame) {

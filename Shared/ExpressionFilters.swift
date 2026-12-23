@@ -125,7 +125,7 @@ enum LipSync {
   /// Downward pitch can inflate the jaw signal even with the lips together.
   /// Use the measured pitch before model adjustments. Keep legacy frames without
   /// lip tracking unchanged, and relax the extra gate when speech is detected.
-  static func lipOpening(jaw: Float, close: Float?, input: [String: Float] = [:]) -> Float {
+  static func lipOpening(jaw: Float, close: Float?, input: [String: Float] = [:], personalJaw: Bool = false) -> Float {
     guard let close, close.isFinite, (0...1).contains(close) else { return jaw }
     let gap = max(0, unit(jaw) - close)
     func smooth(_ x: Float) -> Float {
@@ -133,6 +133,12 @@ enum LipSync {
       return t * t * (3 - 2 * t)
     }
     let pitch = input["ParamAngleY"] ?? 0
+    if personalJaw && pitch.isFinite {
+      // The measured closed-mouth baseline already accounts for pitch. Fade out
+      // the frontal noise gate by the shallowest supported calibration angle.
+      let front = gap * smooth((gap - 0.035) / 0.065)
+      return front + (gap - front) * smooth((-pitch - 4) / 6)
+    }
     let down = pitch.isFinite ? smooth((-pitch - 4) / 18) : 0
     let speech = input[AudioChannel.speech] ?? 0
     let speaking = speech.isFinite ? smooth((speech - 0.3) / 0.5) : 0

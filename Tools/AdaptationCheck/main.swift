@@ -296,7 +296,27 @@ do {
   expect(near(closed.values["arkit.jawOpen"], 0) && near(closed.values["ParamMouthOpenY"], 0), "both renderers corrected")
   expect(near(processed(reloaded, down(0.3, pitch: 0)).values["arkit.jawOpen"], 0.3), "front unchanged")
   expect(near(processed(reloaded, down(1)).values["arkit.jawOpen"], 1), "full opening preserved")
+  let slight = processed(reloaded, down(0.37))
+  expect(slight.personalJaw && near(slight.values["arkit.jawOpen"], 0.1), "personal baseline applied once")
+  let table = slight.values.keys.sorted()
+  let wire = WireInput(slight, session: session, model: "test", revision: UUID(), table: table)
+  let remote = try JSONDecoder().decode(WireInput.self, from: JSONEncoder().encode(wire))
+    .frame(table: table, validate: ExpressionChannel.validate)!
+  for input in [slight, remote] {
+    var engine = ExpressionEngine()
+    _ = engine.evaluate(input, ExpressionSettings())
+    expect(near(engine.output.values["face.mouthOpen"], 0.1), "small opening preserved locally and over wire")
+  }
+  var draft = slight
+  draft.values = down(0.15).values
+  reloaded.correct(&draft, enabled: false, strength: 1)
+  expect(!draft.personalJaw, "disabled preview clears inherited calibration")
+  expect(!processed(reloaded, down(0.3, pitch: 0)).personalJaw, "front uses ordinary noise gate")
+  draft = down(0.15)
+  reloaded.correct(&draft, enabled: true, strength: 0)
+  expect(!draft.personalJaw, "zero strength retains general compensation")
   expect(reloaded.undo() && !reloaded.state.calibrated, "undo standalone capture")
+  expect(!processed(reloaded, down(0.3)).personalJaw, "undo restores general compensation")
   record(a, .neutral)
   record(a, .blink, ["eyeBlinkLeft": 0.8, "eyeBlinkRight": 0.8])
   expect(a.accept(), "ordinary calibration")

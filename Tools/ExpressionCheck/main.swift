@@ -839,6 +839,15 @@ do {
     check(near(pose["face.mouthOpen"]!, 0.14), "small spoken opening survives pitch")
   }
   check(near(LipSync.lipOpening(jaw: 0.14, close: 0, input: ["ParamAngleY": 0]), 0.14), "front sensitivity unchanged")
+  for opening: Float in [0, 0.02, 0.08, 0.15, 0.4] {
+    var input = tick(0).0.with(face(["arkit.jawOpen": opening, "ParamAngleY": -20]))
+    input.personalJaw = true
+    let legacy = try PoseEngine(model)
+    check(near(legacy.values(input, plain)[mouthID], opening * 1.5), "legacy honors personal jaw at \(opening)")
+    var engine = ExpressionEngine()
+    _ = engine.evaluate(input, ExpressionSettings())
+    check(near(engine.output.values["face.mouthOpen"]!, opening), "personal jaw remains proportional")
+  }
   let dropout = try PoseEngine(model)
   let angleID = ids["ParamAngleY"]!
   let tilted = face(["ParamAngleY": 15])
