@@ -1,14 +1,39 @@
-# PuriCamera for Windows 11 x64
+# PuriCamera for Windows 11 x64 · 0.2.0
 
-C++20 の Win32 受信アプリと Media Foundation の仮想カメラソース。iPhone は build 39 以降の Windows 映像専用プロトコル v1 を使用します。現時点ではソースのみで、Windows 実機での動作は未確認です。
+[Releases](https://github.com/gw31415/PuriCamera/releases) の **PuriCameraSetup.exe** が Windows 用インストーラーです。iPhone で描画したアバター映像を受信して、Windows の仮想カメラに出力します。OBS、Python、.NET は不要です。
+
+| 接続方法 | 準備 |
+| --- | --- |
+| USB | Apple デバイスアプリをインストール。データケーブルをつなぎ、iPhone で PC を信頼する |
+| 同一 LAN | 同じ IPv4 サブネットの Wi-Fi または有線 LAN に接続。端末間通信と mDNS を許可する |
+| 自動 | 両方を準備。USB を優先し、抜線時は LAN へ切り替える |
 
 ## 利用手順
 
-1. インストーラーでアプリとカメラソースを登録します。USB 接続には Apple デバイスアプリの Apple Mobile Device Service と、iPhone 側での PC の信頼が必要です。LAN は同じ IPv4 サブネットの Ethernet または Wi-Fi を使用します。
+1. インストーラーでアプリとカメラソースを登録し、スタートメニューから PuriCamera を起動します。登録には管理者権限が必要です。
 2. iPhone の設定で「配信と接続」→「配信先」→「Windows」を選び、「Windowsとのペアリング」を開始します。PC 側も「ペアリング」を選び、同じ6桁の番号を確認して双方で承認します。USB が複数台ある場合は対象の1台だけを接続します。
 3. 「接続と設定」で自動（USB優先）、USBのみ、同一LANのみを選びます。通話アプリでは PuriCamera を選択します。プレビューを閉じるとトレイに常駐します。終了と登録解除はトレイの右クリックから操作します。
 
 鍵の保存場所は既存の Windows 試用版と共通の %LOCALAPPDATA%\PuriCamera\phone.dpapi です。Mac の登録は保持されます。以前の受信アプリは先に終了してください。自動接続先は1台です。
+
+## 配布ファイルの確認
+
+同じ Release から `PuriCameraSetup.exe.sha256` も保存し、ダウンロード先の PowerShell で次を実行します。`True` はファイルのハッシュが一致したことを示します。
+
+```powershell
+(Get-FileHash .\PuriCameraSetup.exe -Algorithm SHA256).Hash -eq ((Get-Content .\PuriCameraSetup.exe.sha256 -Raw) -split '\s+')[0]
+```
+
+## GitHub Actions
+
+[Windows installer](https://github.com/gw31415/PuriCamera/actions/workflows/windows.yml) は MSVC で EXE と DLL をビルドし、Inno Setup でパッケージ化します。サイレントインストール、バイナリのハッシュ、カメラの COM 登録、アンインストール後の登録解除を確認します。実際の iPhone との接続、プレビュー、通話アプリでの映像は実機で確認してください。
+
+| 実行方法 | 成果物 |
+| --- | --- |
+| **Run workflow** で `main` を選択 | Actions の `PuriCamera-Windows-x64` に保存。Release の変更なし |
+| `v0.2.0` 形式のタグを push、またはそのタグで手動実行 | 同じタグの Release にインストーラーと SHA-256 を添付 |
+
+タグの番号は `vcpkg.json` の `version-string` に合わせます。タグで再実行すると同名の Windows ファイルを差し替えます。
 
 ## コンパイル前の検査
 
@@ -22,7 +47,7 @@ MSVC /Zs は翻訳単位を検査し、オブジェクトを生成しません�
 
 ## 配布版を作成する場合
 
-vcpkg の x64-windows-static、CMake 3.25 以上と Inno Setup 6.3 以上を使います。OBS、Python、.NET は実行時に不要です。アプリ本体を一般ユーザーとして起動できるよう、管理者権限を必要とする COM 登録はインストーラーで行います。
+Windows ディレクトリで vcpkg の x64-windows-static、CMake 3.25 以上と Inno Setup 6.3 以上を使います。アプリ本体を一般ユーザーとして起動できるよう、管理者権限を必要とする COM 登録はインストーラーで行います。
 
 ```bat
 cmake -S . -B out -A x64 -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static

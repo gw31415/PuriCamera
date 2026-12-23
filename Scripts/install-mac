@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 app=/Applications/PuriCamera.app
 stage=$(mktemp -d /Applications/.PuriCamera.XXXXXXXX)
-ditto .signed/Build/Products/Debug/PuriCamera.app "$stage/PuriCamera.app"
+ditto "${1:-.signed/Build/Products/Debug/PuriCamera.app}" "$stage/PuriCamera.app"
 codesign --verify --deep --strict "$stage/PuriCamera.app"
 if [[ -d "$app" ]]; then
   [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.amas.PuriCamera.macOS ]]

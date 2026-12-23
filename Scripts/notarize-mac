@@ -1,0 +1,27 @@
+#!/bin/bash
+# Run on the signing Mac with a notarytool keychain profile. No credentials go into CI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+profile=${PURICAMERA_NOTARY_PROFILE:?Set PURICAMERA_NOTARY_PROFILE to a notarytool keychain profile}
+mkdir -p .build
+out=$(mktemp -d "$PWD/.build/distribution.XXXXXX")
+echo "Distribution: $out"
+xcodegen generate
+xcodebuild -quiet archive -project PuriCamera.xcodeproj -scheme PuriCamera \
+  -configuration Release -destination 'generic/platform=macOS' -derivedDataPath .build/release/derived \
+  -archivePath "$out/PuriCamera.xcarchive" -allowProvisioningUpdates ARCHS=arm64 ENABLE_HARDENED_RUNTIME=YES
+xcodebuild -exportArchive -archivePath "$out/PuriCamera.xcarchive" -exportPath "$out/export" \
+  -exportOptionsPlist Scripts/DeveloperID.plist -allowProvisioningUpdates
+cd "$out"
+app=export/PuriCamera.app
+codesign --verify --deep --strict "$app"
+ditto -c -k --keepParent "$app" submit.zip
+xcrun notarytool submit submit.zip --keychain-profile "$profile" --wait --output-format json > submission.json
+[[ $(plutil -extract status raw submission.json) == Accepted ]] || { cat submission.json; exit 1; }
+xcrun stapler staple "$app"
+xcrun stapler validate "$app"
+codesign --verify --deep --strict "$app"
+spctl --assess --type execute --verbose=2 "$app"
+asset=PuriCamera-macos-arm64.zip
+ditto -c -k --keepParent "$app" "$asset"
+shasum -a 256 "$asset" | tee "$asset.sha256"
