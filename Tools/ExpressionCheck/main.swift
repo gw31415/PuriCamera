@@ -821,6 +821,24 @@ do {
   }
   check(LipSync.lipOpening(jaw: 0.03, close: 0) == 0, "resting noise")
   check(LipSync.lipOpening(jaw: 0.07, close: 0) > 0, "small deliberate opening")
+  // Simulate jaw drift that increases with downward pitch, with no lip-close cue.
+  let down = try PoseEngine(model)
+  let mouthID = ids["ParamMouthOpenY"]!
+  for i in 0...60 {
+    let fraction = Float(30 - abs(30 - i)) / 30
+    let pitch = -24 * fraction
+    let jaw = 0.02 + 0.16 * fraction * fraction
+    let sample = face(["ParamAngleY": pitch, "arkit.jawOpen": jaw, "arkit.mouthClose": 0])
+    let pose = ExpressionEngine.synthesize(sample, [:], gain: 1, rounding: false)
+    check(near(pose["face.mouthOpen"]!, 0), "downward drift suppressed")
+    check(near(down.values(tick(i).0.with(sample), plain)[mouthID], 0), "legacy downward drift suppressed")
+  }
+  for pitch: Float in [-30, -20, -10, 0, 20] {
+    let spoken = face(["ParamAngleY": pitch, "arkit.jawOpen": 0.14, "audio.speech": 1])
+    let pose = ExpressionEngine.synthesize(spoken, [:], gain: 1, rounding: false)
+    check(near(pose["face.mouthOpen"]!, 0.14), "small spoken opening survives pitch")
+  }
+  check(near(LipSync.lipOpening(jaw: 0.14, close: 0, input: ["ParamAngleY": 0]), 0.14), "front sensitivity unchanged")
   let dropout = try PoseEngine(model)
   let angleID = ids["ParamAngleY"]!
   let tilted = face(["ParamAngleY": 15])

@@ -499,7 +499,7 @@ struct ExpressionEngine {
     let close = a("mouthClose")
     if let jaw { m["face.jawOpen"] = unit(jaw) }
     if let close { m["face.lipClose"] = close }
-    if let jaw { m["face.mouthOpen"] = LipSync.lipOpening(jaw: unit(jaw), close: close) }
+    if let jaw { m["face.mouthOpen"] = LipSync.lipOpening(jaw: unit(jaw), close: close, input: v) }
     if let x = a("jawForward") { m["face.jawForward"] = x }
     let sideways = a("jawLeft").flatMap { x in a("jawRight").map { x - $0 } }
     if let sideways { m["face.jawShift"] = sideways }

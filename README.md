@@ -4,7 +4,7 @@
 
 ## 版と文書
 
-実装は v0.4.0（build 33）。リリースは公開していない。
+実装は v0.4.0（build 34）。リリースは公開していない。
 
 - [build 26 の検証記録](docs/verification.md)
 - [表情制御・音声連動の設計書（実装前の提案、記録用）](docs/expression-audio.md)
