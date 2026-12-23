@@ -1,0 +1,162 @@
+name: macOS release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZIP: PuriCamera-macos-arm64.zip
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    runs-on: xcode-27
+    timeout-minutes: 35
+    permissions: { contents: read }
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source and prepare Xcode
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          command -v xcodegen || brew install xcodegen
+      - id: build
+        run: |
+          xcodegen generate
+          xcodebuild -quiet -project PuriCamera.xcodeproj -scheme PuriCamera \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/dd/Build/Products/Release/PuriCamera.app"
+          ext="$app/Contents/Library/SystemExtensions/dev.amas.PuriCamera.macOS.Camera.systemextension"
+          version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" == "v$version" ]]
+          test "$version" = "$(plutil -extract CFBundleShortVersionString raw "$ext/Contents/Info.plist")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "APP=$app" >> "$GITHUB_ENV"
+      - name: Embed Developer ID provisioning profile
+        env:
+          PROFILE: ${{ secrets.MACOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          profile="$APP/Contents/embedded.provisionprofile"
+          printf %s "$PROFILE" | base64 -D > "$profile"
+          security cms -D -i "$profile" -o "$RUNNER_TEMP/profile.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$RUNNER_TEMP/profile.plist")" = P5X9736J6B.dev.amas.PuriCamera.macOS
+          ditto -c -k --keepParent "$APP" unsigned.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: unsigned, path: unsigned.zip, if-no-files-found: error }
+
+  sign:
+    needs: build
+    permissions: { id-token: write }
+    uses: gw31415/homebrew-tap/.github/workflows/sign.yml@main
+    with: { app: puricamera, artifact: unsigned }
+
+  verify:
+    needs: [build, sign]
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions: { contents: write }
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    outputs:
+      digest: ${{ steps.test.outputs.digest }}
+      cask: ${{ steps.test.outputs.cask }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with: { name: signed }
+      - run: mv PuriCamera.app.zip "$ZIP"
+      - name: Attach to the shared Windows and macOS release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          gh release view "$tag" || gh release create "$tag" --verify-tag \
+            --title "PuriCamera $tag" --generate-notes || gh release view "$tag"
+          # A retry must keep the original notarized zip and its checksum.
+          assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          if grep -Fxq "$ZIP" <<< "$assets"; then
+            gh release download "$tag" -p "$ZIP" --clobber
+          else
+            gh release upload "$tag" "$ZIP"
+          fi
+          if grep -Fxq "$ZIP.sha256" <<< "$assets"; then
+            gh release download "$tag" -p "$ZIP.sha256"
+            shasum -a 256 -c "$ZIP.sha256"
+          else
+            shasum -a 256 "$ZIP" > "$ZIP.sha256"
+            gh release upload "$tag" "$ZIP.sha256"
+          fi
+      - id: test
+        name: Test the versioned cask and installed camera extension
+        run: |
+          digest=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+          git clone --depth 1 https://github.com/gw31415/homebrew-tap.git tap
+          file=tap/Casks/puricamera.rb
+          sed -i '' -E "s/^  version .*/  version \"$VERSION\"/;s/^  sha256 .*/  sha256 \"$digest\"/" "$file"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "cask=$(shasum -a 256 "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            sed -i '' "s|^  url .*|  url \"file://$PWD/$ZIP\"|" "$file"
+          fi
+          git -C tap -c user.name=ci -c user.email=ci@example.com commit -am test --allow-empty
+          brew tap gw31415/tap "$PWD/tap"
+          brew trust --tap gw31415/tap
+          brew install --cask gw31415/tap/puricamera
+          app=/Applications/PuriCamera.app
+          ext="$app/Contents/Library/SystemExtensions/dev.amas.PuriCamera.macOS.Camera.systemextension"
+          for bundle in "$app" "$ext"; do
+            codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[subject.OU] = "P5X9736J6B" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$bundle"
+            test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$VERSION"
+          done
+          test -s "$app/Contents/embedded.provisionprofile"
+          xcrun stapler validate "$app"
+          brew uninstall --cask gw31415/tap/puricamera
+
+  tap:
+    if: github.ref_type == 'tag'
+    needs: [build, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { id-token: write }
+    steps:
+      - uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05
+        id: sts
+        with:
+          scope: gw31415/homebrew-tap
+          identity: puricamera-release
+      - name: Push only the tested cask
+        env:
+          GH_TOKEN: ${{ steps.sts.outputs.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          CASK: ${{ needs.verify.outputs.cask }}
+        run: |
+          gh auth setup-git
+          git clone --depth 1 https://github.com/gw31415/homebrew-tap.git tap
+          cd tap
+          file=Casks/puricamera.rb
+          old=$(awk -F'"' '/^  version / {print $2}' "$file")
+          test -n "$old"
+          printf '%s\n' "$old" "$VERSION" | sort -VC
+          sed -i -E "s/^  version .*/  version \"$VERSION\"/;s/^  sha256 .*/  sha256 \"$DIGEST\"/" "$file"
+          echo "$CASK  $file" | sha256sum -c -
+          if git diff --quiet; then exit 0; fi
+          test "$old" != "$VERSION"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "puricamera $VERSION" -- "$file"
+          git push origin HEAD:main
