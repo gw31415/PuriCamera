@@ -89,8 +89,8 @@ final class Tracker: NSObject, ARSessionDelegate {
       confidence: values.mapValues { _ in 1 })
     var local: InputFrame?
     if streaming {
-      Adaptation.shared.process(&input)
       Microphone.shared.enrich(&input)
+      Adaptation.shared.process(&input)
       local = Studio.shared.localInput(input, face: values)
       Microphone.inferLive(&input, using: Inference.shared)
     }

@@ -59,7 +59,7 @@ struct AdaptationSettings: View {
         if !store.loaded {
           ProgressView("校正設定を読み込み中")
         } else if !s.calibrated {
-          Text("中立を収録して「校正を適用」を押すと、個人校正がオンになります。")
+          Text("正面でも口が開くときは、唇を軽く閉じて「中立」を収録してください。")
         }
         Toggle(
           "個人校正を使う",
@@ -71,6 +71,13 @@ struct AdaptationSettings: View {
             value: $store.device.strength,
             in: 0...1, step: 0.05
           ).disabled(!store.loaded).accessibilityLabel("個人校正の強さ")
+        }
+        if s.suggestDownClosed {
+          Label("下を向いたときに口が半開きになりますか？　実際には閉じている場合だけ、下の「下を向いて口を閉じる」を収録してください。", systemImage: "lightbulb")
+            .font(.callout)
+        } else {
+          Text("下を向いたときだけ口が開く場合は「下を向いて口を閉じる」だけを収録できます。普段のカメラ位置で試してください。")
+            .font(.callout).foregroundStyle(.secondary)
         }
         ForEach(AdaptationStep.allCases) { step in
           LabeledContent {
@@ -116,7 +123,7 @@ struct AdaptationSettings: View {
       } header: {
         Text("個人校正")
       } footer: {
-        Text("オン・オフと強さは「変更を適用」で保存します。「校正を適用」で収録を確定し、個人校正をオンにします。まず普段の表情を「中立」として収録し、必要な動きを追加してください。「収録」を押したら、約1秒経ってから表情を保ってください。適用するまで配信は変わりません。適用すると以前の校正を置き換えます。保存するのは統計値だけで、このiPhoneの外へは送りません。頭の向きと視線は変更しません。")
+        Text("オン・オフと強さは「変更を適用」で保存します。「校正を適用」で収録を確定し、個人校正をオンにします。まず普段の表情を「中立」として収録し、必要な動きを追加してください。「収録」を押したら、約1秒経ってから表情を保ってください。適用するまで配信は変わりません。「中立」から収録し直すと以前の校正を置き換えます。下向きだけの追加では、ほかの校正を残します。保存するのは統計値だけで、このiPhoneの外へは送りません。頭の向きと視線は変更しません。")
       }
     }
   #endif

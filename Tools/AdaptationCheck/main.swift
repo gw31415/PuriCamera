@@ -264,4 +264,48 @@ recovered.setStrength(0.5)
 expect(Adaptation(storage: file).state.strength == 0.5 && excluded(), "corrupt file replaced")
 try? FileManager.default.removeItem(at: directory)
 
+// Optional closed-mouth check works without first replacing a full face calibration.
+do {
+  let memory = Memory()
+  let a = Adaptation(storage: memory.storage)
+  func down(_ jaw: Float, pitch: Float = -20, speech: Float = 0) -> InputFrame {
+    var f = frame(["jawOpen": jaw])
+    f.values["ParamAngleY"] = pitch
+    f.values["arkit.mouthClose"] = 0
+    f.values["audio.speech"] = speech
+    return f
+  }
+  func feedDown(_ jaw: Float, pitch: Float = -20, speech: Float = 0, count: Int = 90) {
+    for _ in 0..<count { _ = processed(a, down(jaw, pitch: pitch, speech: speech)) }
+  }
+  feedDown(0.3, speech: 1)
+  feedDown(0.3, pitch: 0)
+  feedDown(0.3, count: 12)
+  expect(!a.state.suggestDownClosed, "no suggestion on speech, frontal pose or a brief nod")
+  feedDown(0.3)
+  expect(a.state.suggestDownClosed && memory.data == nil, "suggest but do not auto-calibrate")
+  a.begin(.downClosed)
+  feedDown(0.02)
+  expect(a.candidate == nil && a.state.message.contains("不要"), "no unnecessary correction")
+  a.begin(.downClosed)
+  feedDown(0.3)
+  expect(a.state.hasCandidate && !a.state.enabled && memory.data == nil, "explicit candidate only")
+  expect(a.accept(), "standalone downward capture")
+  let reloaded = Adaptation(storage: memory.storage)
+  let closed = processed(reloaded, down(0.3))
+  expect(near(closed.values["arkit.jawOpen"], 0) && near(closed.values["ParamMouthOpenY"], 0), "both renderers corrected")
+  expect(near(processed(reloaded, down(0.3, pitch: 0)).values["arkit.jawOpen"], 0.3), "front unchanged")
+  expect(near(processed(reloaded, down(1)).values["arkit.jawOpen"], 1), "full opening preserved")
+  expect(reloaded.undo() && !reloaded.state.calibrated, "undo standalone capture")
+  record(a, .neutral)
+  record(a, .blink, ["eyeBlinkLeft": 0.8, "eyeBlinkRight": 0.8])
+  expect(a.accept(), "ordinary calibration")
+  let eyes = processed(a, down(0.3)).values["ParamEyeLOpen"]
+  a.begin(.downClosed)
+  feedDown(0.35)
+  expect(a.accept() && a.state.counts[.blink] != nil, "append without losing previous samples")
+  expect(processed(a, down(0.35)).values["ParamEyeLOpen"] == eyes, "eye curve untouched")
+  expect(a.undo() && a.state.counts[.blink] != nil && a.state.counts[.downClosed] == nil, "undo only mouth addition")
+}
+
 print("adaptation: \(checks) checks passed")

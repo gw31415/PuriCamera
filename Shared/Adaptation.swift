@@ -13,12 +13,21 @@ struct AdaptationCalibration: Codable, Equatable {
       return gamma == 1 ? u : powf(u, gamma)
     }
   }
+  struct ClosedMouth: Codable, Equatable {
+    var pitch, jaw: Float
+  }
+  // Optional so profiles recorded before the downward sample remain readable.
+  var downClosed: ClosedMouth?
   var curves: [String: Curve]
   /// Retained sample count of each labelled example, keyed by the step's name.
   var counts: [String: Int]
 
   var valid: Bool {
-    curves.allSatisfy { id, c in
+    if let downClosed {
+      guard (-40 ... -10).contains(downClosed.pitch), (0...0.5).contains(downClosed.jaw),
+        curves["jawOpen"] != nil else { return false }
+    }
+    return curves.allSatisfy { id, c in
       AdaptationStep.channels.contains(id) && c.neutral >= 0 && c.neutral <= AdaptationLimits.neutral
         && c.gamma >= 0.5 && c.gamma <= 2
         && (c.peak.map { $0 <= 1 && $0 - c.neutral >= AdaptationLimits.span - 0.001 } ?? true)
@@ -35,7 +44,16 @@ struct AdaptationCalibration: Codable, Equatable {
     for (id, curve) in curves {
       let key = "arkit." + id
       guard let x = values[key], x.isFinite, x >= 0, x <= 1 else { continue }
-      let y = x + (curve.map(x) - x) * strength
+      var adjusted = curve
+      if id == "jawOpen", let downClosed, let pitch = values["ParamAngleY"], pitch.isFinite {
+        // Interpolate the resting input, preserving the user's full-open endpoint.
+        let fraction = min(1, max(0, (-pitch - 4) / (-downClosed.pitch - 4)))
+        let blend = fraction * fraction * (3 - 2 * fraction)
+        let ceiling = (curve.peak ?? 1) - AdaptationLimits.span
+        let extra = max(0, min(ceiling, downClosed.jaw) - curve.neutral)
+        adjusted.neutral += extra * blend
+      }
+      let y = x + (adjusted.map(x) - x) * strength
       values[key] = y
       delta[id] = y - x
     }
@@ -65,11 +83,12 @@ enum AdaptationLimits {
 }
 
 enum AdaptationStep: String, CaseIterable, Identifiable {
-  case neutral, blink, blinkHalf, jaw, jawHalf, smile, smileHalf, frown, pucker, browUp, browDown
+  case neutral, downClosed, blink, blinkHalf, jaw, jawHalf, smile, smileHalf, frown, pucker, browUp, browDown
   var id: String { rawValue }
   var label: String {
     switch self {
     case .neutral: "中立（正面で力を抜く）"
+    case .downClosed: "下を向いて口を閉じる"
     case .blink: "両目を閉じる"
     case .blinkHalf: "両目を半分閉じる"
     case .jaw: "口を大きく開ける"
@@ -95,7 +114,7 @@ enum AdaptationStep: String, CaseIterable, Identifiable {
     switch full ?? self {
     case .neutral: Self.channels
     case .blink: ["eyeBlinkLeft", "eyeBlinkRight"]
-    case .jaw: ["jawOpen"]
+    case .jaw, .downClosed: ["jawOpen"]
     case .smile: ["mouthSmileLeft", "mouthSmileRight"]
     case .frown: ["mouthFrownLeft", "mouthFrownRight"]
     case .pucker: ["mouthPucker", "mouthFunnel"]
@@ -183,6 +202,7 @@ final class Adaptation {
     var progress: Float = 0
     var counts = [AdaptationStep: Int]()
     var hasCandidate = false
+    var suggestDownClosed = false
     var metrics = [Metric]()
     var message = ""
   }
@@ -203,6 +223,9 @@ final class Adaptation {
   private var live = [String: Float]()
   private var message = ""
   private var published: Int64 = 0
+  private var suspectedSince: Int64?
+  private var lastSuspect: Int64?
+  private var suggestDownClosed = false
   /// Called on the owning queue, on events and at most five times a second while live.
   var changed: (State) -> Void = { _ in }
 
@@ -215,11 +238,21 @@ final class Adaptation {
   }
 
   var candidate: AdaptationCalibration? {
-    guard let rest = draft[.neutral] else { return nil }
+    let down = draft[.downClosed].flatMap { example -> AdaptationCalibration.ClosedMouth? in
+      guard let pitch = example.values["ParamAngleY"], let jaw = example.values["jawOpen"] else { return nil }
+      return .init(pitch: pitch, jaw: jaw)
+    }
+    guard let rest = draft[.neutral] else {
+      guard let down, let sample = draft[.downClosed] else { return nil }
+      var result = saved.current ?? AdaptationCalibration(curves: ["jawOpen": .init(neutral: 0)], counts: [:])
+      result.downClosed = down
+      result.counts[AdaptationStep.downClosed.rawValue] = sample.count
+      return result
+    }
     var curves = rest.values.filter { AdaptationStep.channels.contains($0.key) }.mapValues {
       AdaptationCalibration.Curve(neutral: $0)
     }
-    for (step, example) in draft where step != .neutral && step.full == nil {
+    for (step, example) in draft where step != .neutral && step != .downClosed && step.full == nil {
       for (id, peak) in example.values where curves[id] != nil {
         if peak - curves[id]!.neutral >= AdaptationLimits.span { curves[id]!.peak = peak }
       }
@@ -230,7 +263,7 @@ final class Adaptation {
       }
     }
     return AdaptationCalibration(
-      curves: curves,
+      downClosed: down, curves: curves,
       counts: Dictionary(uniqueKeysWithValues: draft.map { ($0.key.rawValue, $0.value.count) }))
   }
 
@@ -238,6 +271,7 @@ final class Adaptation {
     var s = State(
       enabled: saved.enabled, strength: saved.strength, calibrated: saved.current != nil,
       canUndo: saved.undo != nil, capturing: capture?.step, message: message)
+    s.suggestDownClosed = suggestDownClosed
     s.progress = Float(capture?.samples.count ?? 0) / Float(AdaptationLimits.samples)
     if let candidate {
       s.hasCandidate = true
@@ -247,7 +281,7 @@ final class Adaptation {
       var before = live
       if saved.enabled { saved.current?.apply(&before, strength: saved.strength) }
       s.metrics = AdaptationStep.channels.compactMap { id in
-        guard candidate.curves[id] != nil, let raw = live["arkit." + id], (0...1).contains(raw),
+        guard (draft[.neutral] != nil || id == "jawOpen"), candidate.curves[id] != nil, let raw = live["arkit." + id], (0...1).contains(raw),
           let a = before["arkit." + id], let b = after["arkit." + id]
         else { return nil }
         return Metric(id: id, before: a, after: b)
@@ -266,6 +300,28 @@ final class Adaptation {
   func process(_ input: inout InputFrame) {
     observe(input)
     correct(&input, enabled: saved.enabled, strength: saved.strength)
+    suggestIfNeeded(input)
+  }
+
+  // A sustained opening is a reason to offer a check, never proof of a closed mouth.
+  // Keep only the start time. Never learn from unlabelled frames.
+  private func suggestIfNeeded(_ input: InputFrame) {
+    guard !suggestDownClosed, capture == nil, draft.isEmpty,
+      saved.current?.downClosed == nil, isFresh(input),
+      let pitch = input.values["ParamAngleY"], (-40 ... -10).contains(pitch),
+      let jaw = input.values["arkit.jawOpen"], (0...0.5).contains(jaw),
+      let close = input.values["arkit.mouthClose"], (0...1).contains(close),
+      (input.values[AudioChannel.speech] ?? 0) < 0.3,
+      (0.035...0.45).contains(LipSync.lipOpening(jaw: jaw, close: close, input: input.values))
+    else { suspectedSince = nil; return }
+    let time = input.captureTime
+    defer { lastSuspect = time }
+    guard let start = suspectedSince, let lastSuspect, time >= lastSuspect,
+      time - lastSuspect <= AdaptationLimits.gap else { suspectedSince = time; return }
+    if time - start >= 1_000_000 {
+      suggestDownClosed = true
+      publish()
+    }
   }
 
   private func isFresh(_ input: InputFrame) -> Bool {
@@ -288,7 +344,7 @@ final class Adaptation {
     }
     let fresh = isFresh(input)
     if capture != nil { collect(input, fresh: fresh) }
-    if draft[.neutral] != nil {
+    if !draft.isEmpty {
       let lost = !fresh && !live.isEmpty
       live = fresh ? input.values : [:]
       if lost || input.captureTime - published >= 200_000 || input.captureTime < published {
@@ -300,6 +356,7 @@ final class Adaptation {
 
   /// Camera interruption or loss of demand. Only the unfinished capture is dropped.
   func reset() {
+    suspectedSince = nil
     live = [:]
     if capture != nil {
       capture = nil
@@ -309,7 +366,7 @@ final class Adaptation {
   }
 
   func begin(_ step: AdaptationStep) {
-    guard step == .neutral || draft[.neutral] != nil else {
+    guard step == .neutral || step == .downClosed || draft[.neutral] != nil else {
       message = "先に中立を収録してください"
       return publish()
     }
@@ -317,8 +374,13 @@ final class Adaptation {
       message = "先に「\(full.label)」を収録してください"
       return publish()
     }
+    if step == .downClosed {
+      draft[.downClosed] = nil
+      suggestDownClosed = false
+    }
     capture = Capture(step: step)
-    message = "姿勢を保ってください"
+    suspectedSince = nil
+    message = step == .downClosed ? "口を軽く閉じ、半開きになる角度まで下を向いてください" : "姿勢を保ってください"
     publish()
   }
 
@@ -418,7 +480,9 @@ final class Adaptation {
     let start = c.start ?? t
     c.start = start
     if t < c.last ?? start { return fail("時刻が戻ったため中止しました") }
-    if t - start > AdaptationLimits.timeout { return fail("顔を安定して検出できませんでした") }
+    if t - start > AdaptationLimits.timeout {
+      return fail(c.step == .downClosed ? "正面から10〜40度ほど下を向き、顔全体をカメラに映してください" : "顔を安定して検出できませんでした")
+    }
     if let last = c.last, t - last > AdaptationLimits.gap {
       return fail("顔の追跡が途切れたため中止しました")
     }
@@ -432,6 +496,16 @@ final class Adaptation {
     for id in ["ParamAngleX", "ParamAngleY", "ParamAngleZ"] {
       guard let x = input.values[id], x.isFinite else { return }
       sample[id] = x
+    }
+    if c.step == .downClosed {
+      guard (-40 ... -10).contains(sample["ParamAngleY"]!),
+        abs(sample["ParamAngleX"]!) <= 20, abs(sample["ParamAngleZ"]!) <= 20 else {
+        if !c.samples.isEmpty { return fail("下を向いたまま姿勢を保ち、もう一度収録してください") }
+        return
+      }
+      let close = input.values["arkit.mouthClose"] ?? 0
+      guard (0...1).contains(close) else { return }
+      sample["mouthClose"] = close
     }
     c.faceTime = input.faceTime
     c.last = t
@@ -453,9 +527,22 @@ final class Adaptation {
       if spread > (head ? AdaptationLimits.headSpread : AdaptationLimits.spread) {
         return fail("動きが安定しませんでした。表情を保ってやり直してください")
       }
-      if !head { median[id] = sorted[sorted.count / 2] }
+      if !head || (c.step == .downClosed && id == "ParamAngleY") { median[id] = sorted[sorted.count / 2] }
     }
-    if c.step == .neutral {
+    if c.step == .downClosed {
+      guard let jaw = median["jawOpen"], let pitch = median["ParamAngleY"], jaw <= 0.5 else {
+        return fail("口を軽く閉じたまま、もう一度収録してください")
+      }
+      let base = draft[.neutral] == nil ? saved.current : candidate
+      let curve = base?.curves["jawOpen"] ?? .init(neutral: 0)
+      guard jaw <= (curve.peak ?? 1) - AdaptationLimits.span else {
+        return fail("口を開けたときとの差が小さいため、正面で「中立」と「口を大きく開ける」を収録してください")
+      }
+      let opening = LipSync.lipOpening(jaw: curve.map(jaw), close: median["mouthClose"], input: ["ParamAngleY": pitch])
+      guard opening > 0.005 else {
+        return fail("この角度では口が閉じています。下向きの補正は不要です。正面でも開く場合は「中立」を収録してください")
+      }
+    } else if c.step == .neutral {
       let turned = ["ParamAngleX", "ParamAngleY"].contains { id in
         abs(c.samples[c.samples.count / 2][id]!) > AdaptationLimits.frontal
       }
@@ -479,7 +566,7 @@ final class Adaptation {
     }
     draft[c.step] = Example(values: median, count: c.samples.count)
     capture = nil
-    message = "収録しました"
+    message = c.step == .downClosed ? "閉じた口に開きが検出されました。「校正を適用」で下向きの補正を保存できます。" : "収録しました"
     publish()
   }
 
