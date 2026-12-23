@@ -79,6 +79,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   private let source = UUID()
   private var epoch: UInt64 = 0, inputSequence: UInt64 = 0
   private var faceTime: Int64?
+  private var lastGaze: SIMD2<Float>?
   private var captureClock = CaptureClock()
   @discardableResult private func inputFrame(fresh: Bool) -> InputFrame {
     inputSequence += 1
@@ -86,7 +87,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     var input = InputFrame(
       sessionID: source, epoch: epoch, sequence: inputSequence, captureTime: microseconds(now()),
       duration: 33_333, faceTime: fresh ? faceTime : nil, values: values,
-      confidence: values.mapValues { _ in 1 })
+      confidence: values.mapValues { _ in 1 }, measuredGaze: fresh && lastGaze != nil)
     var local: InputFrame?
     if streaming {
       Microphone.shared.enrich(&input)
@@ -267,6 +268,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     ar?.delegate = nil
     ar?.pause()
     ar = nil
+    lastGaze = nil
     face = [:]
     faceTime = nil
     Adaptation.shared.reset()
@@ -422,6 +424,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   func sessionWasInterrupted(_ session: ARSession) {
     guard session === ar else { return }
     tracking.interrupt()
+    lastGaze = nil
     Adaptation.shared.reset()
     Studio.shared.resetCameraInference()
     face = [:]
@@ -447,6 +450,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     guard let a = frame.anchors.lazy.compactMap({ $0 as? ARFaceAnchor }).first(where: { $0.isTracked })
     else {
       tracking.faceMissing()
+      lastGaze = nil
       face = [:]
       faceTime = nil
       return
@@ -468,7 +472,11 @@ final class Tracker: NSObject, ARSessionDelegate {
     let position = RotationFilter.corrected(
       simd_quatf(angle: 0, axis: SIMD3<Float>(0, 0, 1)), quarterTurn: quarter, roll: roll ?? 0
     ).act(SIMD3<Float>(column.x, column.y, column.z))
-    if tracking.center.sample(orientation, position, manual: calibrationID != nil) {
+    func b(_ key: ARFaceAnchor.BlendShapeLocation) -> Float { a.blendShapes[key]?.floatValue ?? 0 }
+    let blink = SIMD2<Float>(b(.eyeBlinkLeft), b(.eyeBlinkRight))
+    let eyes = EyeDirection.measure(a.leftEyeTransform.columns.2, a.rightEyeTransform.columns.2, blink: blink)
+    if tracking.center.sample(orientation, position, manual: calibrationID != nil,
+      eyeAngles: max(blink.x, blink.y) < 0.5 ? eyes : nil) {
       calibrationID = nil
       reportCalibration(nil)
       syncCamera()
@@ -476,13 +484,17 @@ final class Tracker: NSObject, ARSessionDelegate {
     }
     let v = RotationFilter.angles(
       orientation, center: tracking.center.orientation ?? orientation)
-    func b(_ key: ARFaceAnchor.BlendShapeLocation) -> Float { a.blendShapes[key]?.floatValue ?? 0 }
+    if let eyes {
+      lastGaze = EyeDirection.normalized(eyes, center: tracking.center.gaze)
+    } else if min(blink.x, blink.y) < 0.8 {
+      lastGaze = nil
+    }
     face = [
       "ParamAngleX": v.x, "ParamAngleY": v.y, "ParamAngleZ": v.z, "ParamBodyAngleX": v.x,
       "ParamBodyAngleY": v.y, "ParamBodyAngleZ": v.z,
       "ParamEyeLOpen": 1 - b(.eyeBlinkLeft), "ParamEyeROpen": 1 - b(.eyeBlinkRight),
-      "ParamEyeBallX": b(.eyeLookOutLeft) - b(.eyeLookInLeft),
-      "ParamEyeBallY": b(.eyeLookUpLeft) - b(.eyeLookDownLeft),
+      "ParamEyeBallX": lastGaze?.x ?? (b(.eyeLookOutLeft) - b(.eyeLookInLeft)),
+      "ParamEyeBallY": lastGaze?.y ?? (b(.eyeLookUpLeft) - b(.eyeLookDownLeft)),
       "ParamMouthOpenY": b(.jawOpen),
       "ParamMouthForm": b(.mouthSmileLeft) + b(.mouthSmileRight) - b(.mouthFrownLeft)
         - b(.mouthFrownRight), "ParamBrowLY": b(.browInnerUp) - b(.browDownLeft),

@@ -185,6 +185,11 @@ struct ExpressionEngine {
     }
     if present, reseed || input.faceTime != faceStamp {
       var measured = Self.synthesize(values, adjustments, gain: s.preset.gain, rounding: rounding, personalJaw: input.personalJaw)
+      // Preserve the original blend shapes for custom mappings and older senders.
+      if input.measuredGaze {
+        if let x = values["ParamEyeBallX"] { measured["face.gazeX"] = min(1, max(-1, x)) }
+        if let y = values["ParamEyeBallY"] { measured["face.gazeY"] = min(1, max(-1, y)) }
+      }
       for (id, n) in s.neutral where measured[id] != nil && values[id] == nil && n.isFinite {
         measured[id] = min(1, max(-1, measured[id]! - n))
       }
@@ -392,7 +397,6 @@ struct ExpressionEngine {
       return min(r.high, max(r.low, (adjustments[id] ?? c.initial).correct(x, c)))
     }
     let turn = Approach.cutoffScale((adjustments["ParamAngleX"] ?? Channel.byID["ParamAngleX"]!.initial).response)
-    let glance = Approach.cutoffScale((adjustments["ParamEyeBallX"] ?? Channel.byID["ParamEyeBallX"]!.initial).response)
     for (i, id) in ["ParamAngleX", "ParamAngleY", "ParamAngleZ"].enumerated() {
       head[i].minCutoff = 2 * turn
       head[i].beta = 0.03 * turn
@@ -401,6 +405,7 @@ struct ExpressionEngine {
       out[id] = corrected(id, reseed ? x : head[i].filter(x, dt: dt))
     }
     for (i, id) in ["ParamEyeBallX", "ParamEyeBallY"].enumerated() {
+      let glance = Approach.cutoffScale((adjustments[id] ?? Channel.byID[id]!.initial).response)
       gaze[i].minCutoff = 2.5 * glance
       gaze[i].beta = 0.6 * glance
       let name = "face.gaze" + id.suffix(1)

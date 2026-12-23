@@ -1,10 +1,37 @@
 import Foundation
 import simd
 
+/// ARKit eye axes are relative to the face, so turning the head is not a glance.
+enum EyeDirection {
+  static func measure(_ left: SIMD4<Float>, _ right: SIMD4<Float>, blink: SIMD2<Float>) -> SIMD2<Float>? {
+    var sum = SIMD2<Float>.zero
+    var weight: Float = 0
+    for (axis, closed) in [(left, blink.x), (right, blink.y)] {
+      guard axis.x.isFinite, axis.y.isFinite, axis.z.isFinite, axis.z > 0.5,
+        closed.isFinite, closed < 0.8 else { continue }
+      let open = 1 - max(0, closed)
+      let angles = SIMD2<Float>(atan2(axis.x, axis.z), atan2(axis.y, hypot(axis.x, axis.z)))
+      sum += angles * (open * open)
+      weight += open * open
+    }
+    guard weight > 0 else { return nil }
+    return sum / weight * (180 / Float.pi)
+  }
+
+  static func normalized(_ angles: SIMD2<Float>, center: SIMD2<Float>) -> SIMD2<Float> {
+    // A glance across a nearby screen should use most of the model's eye travel.
+    let v = (angles - center) / SIMD2<Float>(16, 12)
+    return simd_clamp(v, SIMD2(repeating: -1), SIMD2(repeating: 1))
+  }
+}
+
 /// A completed center survives a camera interruption. Partial averages belong to one run.
 struct FaceCenter {
   private(set) var orientation: simd_quatf?
   private(set) var position: SIMD3<Float>?
+  private(set) var gaze = SIMD2<Float>.zero
+  private var gazeSum = SIMD2<Float>.zero
+  private var gazeCount = 0
   private var samples = 0
   private var candidate: simd_quatf?
   private var positionSum = SIMD3<Float>()
@@ -12,6 +39,8 @@ struct FaceCenter {
   var empty: Bool { samples == 0 }
 
   mutating func beginManual() {
+    gazeSum = .zero
+    gazeCount = 0
     candidate = nil
     count = 0
     positionSum = .zero
@@ -19,12 +48,14 @@ struct FaceCenter {
   mutating func discardPartial() {
     if samples < 30 { self = FaceCenter() } else { beginManual() }
   }
-  mutating func sample(_ rotation: simd_quatf, _ point: SIMD3<Float>, manual: Bool) -> Bool {
+  mutating func sample(_ rotation: simd_quatf, _ point: SIMD3<Float>, manual: Bool, eyeAngles: SIMD2<Float>? = nil) -> Bool {
     if manual {
+      if let eyeAngles { gazeSum += eyeAngles; gazeCount += 1 }
       count += 1
       candidate = simd_slerp(candidate ?? rotation, rotation, 1 / Float(count))
       positionSum += point
       guard count == 30 else { return false }
+      if gazeCount >= 15 { gaze = gazeSum / Float(gazeCount) }
       orientation = candidate
       position = positionSum / 30
       samples = 30

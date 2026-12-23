@@ -9,6 +9,32 @@ func expect(_ condition: Bool, _ message: String, line: UInt = #line) {
     exit(1)
   }
 }
+do {
+  func axis(_ x: Float, _ y: Float) -> SIMD4<Float> {
+    let h = x * Float.pi / 180, v = y * Float.pi / 180
+    return SIMD4(sin(h) * cos(v), sin(v), cos(h) * cos(v), 0)
+  }
+  for x: Float in [-16, 0, 16] {
+    for y: Float in [-12, 0, 12] {
+      let angles = EyeDirection.measure(axis(x + 3, y), axis(x - 3, y), blink: .zero)!
+      let value = EyeDirection.normalized(angles, center: .zero)
+      expect(simd_length(value - SIMD2(x / 16, y / 12)) < 0.001, "both eyes, horizontal and vertical signs")
+    }
+  }
+  let left = axis(-12, 3), right = axis(8, -5)
+  expect(EyeDirection.measure(left, right, blink: .one) == nil, "blink holds previous gaze")
+  let wink = EyeDirection.measure(left, right, blink: SIMD2(1, 0))!
+  expect(simd_length(wink - SIMD2(8, -5)) < 0.001, "open eye wins")
+  expect(EyeDirection.measure(SIMD4(repeating: .nan), .zero, blink: .zero) == nil, "unavailable transforms")
+  var center = FaceCenter()
+  let straight = simd_quatf(angle: 0, axis: SIMD3<Float>(0,1,0))
+  center.beginManual()
+  for i in 0..<30 {
+    _ = center.sample(straight, .zero, manual: true, eyeAngles: i < 5 ? nil : wink)
+  }
+  expect(simd_length(EyeDirection.normalized(wink, center: center.gaze)) < 0.001, "recenter ignores blinks")
+  expect(EyeDirection.normalized(SIMD2(40,-40), center: center.gaze) == SIMD2(1,-1), "bounded travel")
+}
 func update(_ s: inout TrackingState, _ wanted: Bool, _ access: CameraAccess = .granted)
   -> TrackingState.Action
 { s.update(wanted: wanted, access: access, supported: true) }

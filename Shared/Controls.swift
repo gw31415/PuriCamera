@@ -450,6 +450,9 @@ struct Editor: View {
         } header: {
           Text(c.group + " ・ モデル共通")
         } footer: {
+          if key == "ParamEyeBallX" || key == "ParamEyeBallY" {
+            Text("視線がずれるときは、正面を見たまま「正面を再設定」を押してください。瞳の動きが小さいときは感度を上げます。")
+          }
           if key == "ParamMouthOpenY" {
             Text("口を閉じても開くときは「開き始め」を少し上げます。下を向いたときだけ開く場合は、iPhoneの「表情」→「個人校正」で「下を向いて口を閉じる」を収録してください。")
           }

@@ -291,6 +291,26 @@ do {
   check(half > 0.4 && half < 0.65 && near(released(2_200_000, was: []), 0.8), "a released fixed value glides back to its rule")
 }
 
+// Direct eye angles override neutral blend shapes in both previews.
+do {
+  var input = frame(1, face())
+  input.values["ParamEyeBallX"] = 0.65
+  input.values["ParamEyeBallY"] = -0.45
+  input.measuredGaze = true
+  let table = input.values.keys.sorted()
+  let wire = WireInput(input, session: session, model: "eye", revision: UUID(), table: table)
+  let remote = try JSONDecoder().decode(WireInput.self, from: JSONEncoder().encode(wire))
+    .frame(table: table, validate: ExpressionChannel.validate)!
+  for sample in [input, remote] {
+    var engine = ExpressionEngine()
+    var settings = ExpressionSettings()
+    settings.saccade = 0
+    _ = engine.evaluate(sample, settings)
+    check(near(engine.output.values["ParamEyeBallX"]!, 0.65), "direct horizontal gaze")
+    check(near(engine.output.values["ParamEyeBallY"]!, -0.45), "direct vertical gaze")
+  }
+}
+
 // MARK: §3 gaze, expressions, presets, One Euro
 
 do {
