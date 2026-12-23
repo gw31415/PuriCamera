@@ -103,7 +103,7 @@ jobs:
           }
           if (Test-Path -LiteralPath $clsid) { throw 'Uninstall did not remove the camera class' }
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  PuriCameraSetup.exe" | Set-Content -Encoding ascii "$installer.sha256"
+          [IO.File]::WriteAllText("$installer.sha256", "$hash  PuriCameraSetup.exe`n", [Text.Encoding]::ASCII)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
