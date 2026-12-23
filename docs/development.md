@@ -1,5 +1,7 @@
 # Apple 向けの開発と検証
 
+Mac 版は Homebrew でのインストールを推奨します。ターミナルで `brew install --cask gw31415/tap/puricamera` を実行すると、USB 接続用のツールも入ります。
+
 [README](../README.md) · [Windows 向けの開発](../Windows/README.md) · [実機テスト](#実機テスト)
 
 ## iPhone にインストールする

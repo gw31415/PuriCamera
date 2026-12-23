@@ -4,11 +4,11 @@
 
 **iPhoneだけで試す**　前面カメラに顔を向け、カメラを許可します。標準モデルが動いたら「正面を再設定」をタップ。マイクやパソコンは不要です。
 
-**パソコンで使う**　[デスクトップ版のダウンロード](https://github.com/gw31415/PuriCamera/releases/latest)からお使いの機種に合うファイルを選びます。
+**パソコンで使う**　MacではHomebrewを推奨します。手動インストール用のZIPとWindows版は[配布ページ](https://github.com/gw31415/PuriCamera/releases/latest)から入手できます。
 
-| 環境 | ファイル | 準備 |
+| 環境 | 入手方法 | 準備 |
 |---|---|---|
-| Apple Silicon、macOS 14.4以降 | PuriCamera-macos-arm64.zip | アプリケーションに移し、設定でカメラ拡張を有効化。USB接続にはHomebrewのlibusbmuxdが必要です。 |
+| Apple Silicon、macOS 14.4以降 | `brew install --cask gw31415/tap/puricamera` | USB接続用のツールも入ります。起動後、設定でカメラ拡張を有効にします。 |
 | Windows 11 x64 | PuriCameraSetup.exe | インストーラーを実行。USB接続にはAppleデバイスアプリが必要です。 |
 
 1. iPhoneの設定で「PCを追加」、パソコンで「ペアリング」を押します。

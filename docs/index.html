@@ -15,7 +15,7 @@
 <h2>まずはiPhoneだけで</h2>
 <p>iOS 17.4以降の顔追跡に対応したiPhoneでカメラを許可し、画面に顔を向けます。標準モデルが動いたら「正面を再設定」をタップ。マイクやアカウントは不要です。</p>
 <h2>パソコンで使う</h2>
-<ul><li><a href="https://github.com/gw31415/PuriCamera/releases/latest/download/PuriCamera-macos-arm64.zip">Mac版をダウンロード</a>（Apple Silicon、macOS 14.4以降）。アプリケーションに移し、設定でカメラ拡張を有効にします。USB接続にはHomebrewのlibusbmuxdが必要です。</li>
+<ul><li>Mac（Apple Silicon、macOS 14.4以降）では<a href="https://brew.sh/ja/">Homebrew</a>を推奨します。ターミナルで次を実行すると、USB接続用のツールも入ります。<p><code style="overflow-wrap:anywhere">brew install --cask gw31415/tap/puricamera</code></p>手動で入れる場合は<a href="https://github.com/gw31415/PuriCamera/releases/latest/download/PuriCamera-macos-arm64.zip">Mac版をダウンロード</a>し、ZIPを展開してアプリケーションに移します。起動後、設定でカメラ拡張を有効にしてください。</li>
 <li><a href="https://github.com/gw31415/PuriCamera/releases/latest/download/PuriCameraSetup.exe">Windows版をダウンロード</a>（Windows 11 x64）。USB接続にはAppleデバイスアプリが必要です。</li></ul>
 <ol><li>USBまたは同じLANで接続し、iPhoneの設定を開きます。</li><li>iPhoneの「PCを追加」とPCの「ペアリング」を押し（旧版では配信先を選んで双方で「ペアリング」）、6桁の番号が一致したときだけiPhoneで送信内容を確認して「番号を確認して送信を許可」を押し、PCでも承認します。</li><li>iPhoneでアプリを開いたまま、通話アプリでカメラに「PuriCamera」を選びます。</li></ol>
 <h2>うまく動かないとき</h2>

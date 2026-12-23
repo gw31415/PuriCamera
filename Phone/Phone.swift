@@ -1108,7 +1108,9 @@ struct DesktopInstallHelp: View {
           ForEach(Desktop.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }.pickerStyle(.segmented)
         if desktop == .mac {
-          Text("「Mac版をダウンロード」を選び、ZIPを展開します。PuriCameraをアプリケーションに移し、起動して設定でカメラ拡張を有効にします。")
+          Text("MacではHomebrewがおすすめです。ターミナルで次のコマンドを実行すると、USB接続用のツールも入ります。")
+          Text("brew install --cask gw31415/tap/puricamera").font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+          Text("Homebrewを使わない場合は、配布ページのZIPを展開し、PuriCameraをアプリケーションに移します。起動後、設定でカメラ拡張を有効にします。")
           Text("Appleシリコン搭載のMacとmacOS 14.4以降が必要です。")
         } else {
           Text("「Windows版をダウンロード」を選び、PuriCameraSetup.exeを実行します。インストール後、スタートメニューからPuriCameraを開きます。")

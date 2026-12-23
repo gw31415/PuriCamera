@@ -30,22 +30,24 @@ flowchart LR
 
 ### 1. 配信先を準備する
 
-| | Mac | Windows |
-| --- | --- | --- |
-| 対応環境 | Apple Silicon、macOS 14.4 以上 | Windows 11 x64 |
-| v0.2.1 をダウンロード | [PuriCamera-macos-arm64.zip](https://github.com/gw31415/PuriCamera/releases/download/v0.2.1/PuriCamera-macos-arm64.zip) | [PuriCameraSetup.exe](https://github.com/gw31415/PuriCamera/releases/download/v0.2.1/PuriCameraSetup.exe) |
-| インストール | ZIP を展開し、アプリを `/Applications` に移動 | インストーラーを実行 |
-| USB に必要なもの | `brew install libusbmuxd` | Apple デバイスアプリ |
-| ワイヤレス | 同じ Wi-Fi またはピア間 Wi-Fi | 同一 LAN。PC は有線でも可 |
-| アバターを描画する端末 | Mac または iPhone | iPhone |
-
-[GitHub Releases](https://github.com/gw31415/PuriCamera/releases) で配布ファイルを確認してください。Windows 版の実機動作は未確認です。OBS、Python、.NET は不要です。
-
-Mac では [Homebrew](https://github.com/gw31415/homebrew-tap) からもインストールできます。USB 接続に必要な `libusbmuxd` も一緒に入ります。
+**Mac では [Homebrew](https://brew.sh/ja/) を推奨します。** ターミナルで次のコマンドを実行すると、USB 接続に必要な `libusbmuxd` も一緒に入ります。
 
 ```sh
 brew install --cask gw31415/tap/puricamera
 ```
+
+Homebrew を使わない場合は、下表の ZIP を利用できます。
+
+| | Mac | Windows |
+| --- | --- | --- |
+| 対応環境 | Apple Silicon、macOS 14.4 以上 | Windows 11 x64 |
+| 手動ダウンロード | [PuriCamera-macos-arm64.zip](https://github.com/gw31415/PuriCamera/releases/download/v0.2.1/PuriCamera-macos-arm64.zip) | [PuriCameraSetup.exe](https://github.com/gw31415/PuriCamera/releases/download/v0.2.1/PuriCameraSetup.exe) |
+| 手動インストール | ZIP を展開し、アプリを `/Applications` に移動 | インストーラーを実行 |
+| USB に必要なもの | Homebrew 版は自動導入。手動なら `brew install libusbmuxd` | Apple デバイスアプリ |
+| ワイヤレス | 同じ Wi-Fi またはピア間 Wi-Fi | 同一 LAN。PC は有線でも可 |
+| アバターを描画する端末 | Mac または iPhone | iPhone |
+
+[GitHub Releases](https://github.com/gw31415/PuriCamera/releases) で配布ファイルを確認してください。Windows 版の実機動作は未確認です。OBS、Python、.NET は不要です。
 
 Mac で初めて起動したら、メニューバーのカメラを右クリックし、「設定…」→「カメラ拡張を有効にする」を選びます。macOS のシステム設定でも許可してください。
 
