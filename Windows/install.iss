@@ -1,7 +1,12 @@
+#ifndef AppSemVer
+  #define AppSemVer "0.2.0"
+#endif
 [Setup]
 AppId=PuriCamera.Native
 AppName=PuriCamera
-AppVersion=0.4.0
+AppVersion={#AppSemVer}
+VersionInfoVersion={#AppSemVer}.0
+OutputDir=Output
 DefaultDirName={autopf}\PuriCamera
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

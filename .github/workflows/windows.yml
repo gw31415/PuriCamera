@@ -1,0 +1,118 @@
+name: Windows installer
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      VCPKG_DISABLE_METRICS: '1'
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}\\binary-cache,readwrite"
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check release version
+        run: |
+          $version = (Get-Content -Raw vcpkg.json | ConvertFrom-Json).'version-string'
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric release version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Expected tag v$version for this source tree"
+          }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: binary-cache
+          key: windows-2025-x64-static-${{ hashFiles('Windows/vcpkg.json') }}
+
+      - name: Build app and camera source with MSVC
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -Type Directory -Force "$env:GITHUB_WORKSPACE\binary-cache" | Out-Null
+          cmake -S . -B out -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          cmake --build out --config Release --parallel
+          cmake --install out --config Release --prefix stage
+
+      - name: Package and smoke-test the installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { $iscc = (Get-Command iscc.exe).Source }
+          & $iscc "/DAppSemVer=$env:APP_VERSION" install.iss
+          $installer = Resolve-Path Output\PuriCameraSetup.exe
+          function Run-Setup($exe) {
+            $p = Start-Process -FilePath $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "$exe failed with exit code $($p.ExitCode)" }
+          }
+          Run-Setup $installer.Path
+          $installed = "$env:ProgramFiles\PuriCamera"
+          $clsid = 'HKLM:\SOFTWARE\Classes\CLSID\{166F4346-473E-40A8-9B71-EA78D8DE14F3}\InprocServer32'
+          try {
+            foreach ($file in 'PuriCamera.exe','PuriCameraSource.dll') {
+              if ((Get-FileHash "stage\$file").Hash -ne (Get-FileHash "$installed\$file").Hash) {
+                throw "Installed binary differs from stage: $file"
+              }
+            }
+            if ((Get-Item -LiteralPath $clsid).GetValue('') -ne "$installed\PuriCameraSource.dll") {
+              throw 'Camera COM registration mismatch'
+            }
+          } finally {
+            Run-Setup "$installed\unins000.exe"
+          }
+          if (Test-Path -LiteralPath $clsid) { throw 'Uninstall did not remove the camera class' }
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  PuriCameraSetup.exe" | Set-Content -Encoding ascii "$installer.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PuriCamera-Windows-x64
+          path: |
+            Windows/Output/PuriCameraSetup.exe
+            Windows/Output/PuriCameraSetup.exe.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: PuriCamera-Windows-x64
+      - name: Attach Windows installer to the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha256sum --check PuriCameraSetup.exe.sha256
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "PuriCamera $TAG" --generate-notes \
+              || gh release view "$TAG" >/dev/null
+          fi
+          gh release upload "$TAG" PuriCameraSetup.exe PuriCameraSetup.exe.sha256 --clobber
