@@ -37,28 +37,49 @@ jobs:
           }
           "APP_VERSION=$version" >> $env:GITHUB_ENV
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: dependencies
         with:
           path: binary-cache
           key: windows-2025-x64-static-${{ hashFiles('Windows/vcpkg.json') }}
 
-      - name: Build app and camera source with MSVC
+      - name: Locate the installed MSVC toolchain and configure dependencies
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC x64 not found' }
+          "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
           New-Item -Type Directory -Force "$env:GITHUB_WORKSPACE\binary-cache" | Out-Null
-          cmake -S . -B out -G "Visual Studio 17 2022" -A x64 `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows-static
-          cmake --build out --config Release --parallel
-          cmake --install out --config Release --prefix stage
+          vcpkg install --triplet x64-windows-static --x-install-root="$PWD\out\vcpkg_installed"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        with:
+          path: binary-cache
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+
+      - name: Build app and camera source with MSVC
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          cmake -S . -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl ^
+            "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake" ^
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_INSTALL=OFF || exit /b 1
+          cmake --build out --parallel || exit /b 1
+          cmake --install out --prefix stage || exit /b 1
 
       - name: Package and smoke-test the installer
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path $iscc)) { $iscc = (Get-Command iscc.exe).Source }
+          if (!(Test-Path $iscc)) {
+            $existing = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($existing) { $iscc = $existing.Source }
+            else { choco install innosetup --version=6.7.1 --yes --no-progress }
+          }
+          if (!(Test-Path $iscc)) { throw 'Inno Setup compiler not found' }
           & $iscc "/DAppSemVer=$env:APP_VERSION" install.iss
           $installer = Resolve-Path Output\PuriCameraSetup.exe
           function Run-Setup($exe) {
