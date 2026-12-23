@@ -21,7 +21,13 @@ enum EyeDirection {
   static func normalized(_ angles: SIMD2<Float>, center: SIMD2<Float>) -> SIMD2<Float> {
     // A glance across a nearby screen should use most of the model's eye travel.
     let v = (angles - center) / SIMD2<Float>(16, 12)
-    return simd_clamp(v, SIMD2(repeating: -1), SIMD2(repeating: 1))
+    // Keep small fixations unchanged, then expand deliberate glances smoothly.
+    func travel(_ x: Float) -> Float {
+      let t = min(1, max(0, (abs(x) - 0.08) / 0.32))
+      let gain = 1 + 0.5 * t * t * (3 - 2 * t)
+      return min(1, max(-1, x * gain))
+    }
+    return SIMD2(travel(v.x), travel(v.y))
   }
 }
 

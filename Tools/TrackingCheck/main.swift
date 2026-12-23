@@ -21,6 +21,14 @@ do {
       expect(simd_length(value - SIMD2(x / 16, y / 12)) < 0.001, "both eyes, horizontal and vertical signs")
     }
   }
+  for sign: Float in [-1, 1] {
+    let center = SIMD2<Float>(2, -1)
+    for (fraction, expected): (Float, Float) in [(0.05, 0.05), (0.5, 0.75), (0.7, 1)] {
+      let angles = center + SIMD2<Float>(16, 12) * (fraction * sign)
+      let gaze = EyeDirection.normalized(angles, center: center)
+      expect(simd_length(gaze - SIMD2(repeating: expected * sign)) < 0.001, "stable center and wider glances")
+    }
+  }
   let left = axis(-12, 3), right = axis(8, -5)
   expect(EyeDirection.measure(left, right, blink: .one) == nil, "blink holds previous gaze")
   let wink = EyeDirection.measure(left, right, blink: SIMD2(1, 0))!
