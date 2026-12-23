@@ -237,7 +237,10 @@ final class AudioCapture {
   private let store = VoiceProfileStore()
   private let consentKey = "audio.consent", inputKey = "audio.input"
   private var demand = false
-  private var learning: (token: UUID, state: AudioLearningState, since: Double)?
+  private var learning: (token: UUID, state: AudioLearningState, since: Double)? {
+    // Meter ticks send state directly, without calling publish().
+    didSet { state.learning = learning?.state }
+  }
   /// Profile key of the mic being learned.
   private var learningInput = ""
   private var candidate: VoiceCandidate?
@@ -659,7 +662,6 @@ final class AudioCapture {
   }
 
   private func publish() {
-    state.learning = learning?.state
     state.preferred = UserDefaults.standard.string(forKey: inputKey) ?? ""
     let (ok, reason) = Self.availability(state, hold: interruptionHold ?? hold)
     state.available = ok

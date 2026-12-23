@@ -315,6 +315,13 @@ do {
     return t
   }
   if case .success = VoiceProfile.build(learningTakes()) { check(true, "valid data accepted") } else { check(false, "valid data rejected") }
+  var silent = learningTakes()
+  let zeros = measure([Float](repeating: 0, count: 16000))
+  for i in 0..<3 { silent[i] = zeros }
+  if case .failure(let error) = VoiceProfile.build(silent) {
+    check(false, "digital silence rejected: \(error)")
+  } else { check(true, "digital silence accepted") }
+  fails(replace(silent, 3, zeros), .quiet(3), "only the first vowel requires speech")
   fails(Array(learningTakes().dropLast()), .count(17), "missing take")
   fails(replace(learningTakes(), 4, Array(measure(Synth.vowel("I", seconds: 0.3, db: -22, seed: 31)).prefix(20))), .short(4), "short take")
   fails(replace(learningTakes(), 6, measure(Synth.clipped(Synth.vowel("U", seconds: 0.6, db: -4)))), .clipped(6), "clipped take")

@@ -134,7 +134,7 @@ struct AudioDeviceSettings: View {
           Text(
             l.recording
               ? l.label == "無音" ? "静かにしてください" : "「\(Self.kana[l.label] ?? l.label)」と発音してください"
-              : "準備中…"
+              : l.label == "無音" ? "声を出さずにお待ちください" : "まもなく「\(Self.kana[l.label] ?? l.label)」の録音を開始します"
           ).font(.callout).foregroundStyle(.secondary)
           ProgressView(value: l.recording ? l.progress : 0).progressViewStyle(.linear)
           ProgressView(value: l.level).progressViewStyle(.linear).tint(.green)
