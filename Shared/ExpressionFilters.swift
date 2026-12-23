@@ -122,6 +122,16 @@ struct GestureState {
 /// for audio, the speech probability. Corners are never derived from audio, so a silent
 /// smile is kept. A clear lip closure suppresses the audio part.
 enum LipSync {
+  /// Estimate lip separation independently of head pitch. A closed mouth can still
+  /// have a lowered jaw. Keep old frames without a lip measurement unchanged.
+  static func lipOpening(jaw: Float, close: Float?) -> Float {
+    guard let close, close.isFinite, (0...1).contains(close) else { return jaw }
+    let gap = max(0, unit(jaw) - close)
+    // Fade in small movements smoothly so tracking noise does not pop the lips open.
+    let t = unit((gap - 0.035) / 0.065)
+    return gap * t * t * (3 - 2 * t)
+  }
+
   struct Audio {
     var open: Float, weight: Float, close: Float
     /// Share of the opening assigned to audio before confidence and speech probability.

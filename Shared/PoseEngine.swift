@@ -138,6 +138,9 @@ final class PoseEngine {
       filtered["ParamMouthOpenY"] = nil
     }
     voice = (input.audioEpoch, input.audioSource)
+    if let jaw = raw["ParamMouthOpenY"] {
+      raw["ParamMouthOpenY"] = LipSync.lipOpening(jaw: jaw, close: raw["arkit.mouthClose"])
+    }
     let share = profile.v2?.lipSync ?? 0.25
     if var audio = LipSync.audio(raw, input.confidence, share: share) {
       LipSync.refine(&audio, raw, input.confidence)

@@ -803,6 +803,24 @@ do {
   // The v0.1 entry point still accepts a plain dictionary.
   let streamed = try PoseEngine(model)
   check(streamed.values(face(), plain).allSatisfy(\.isFinite), "raw entry point")
+  // A nod can lower the jaw while the lips remain together.
+  let nod = try PoseEngine(model)
+  for i in 0..<30 {
+    let angle = Float(sin(Double(i) * 0.2))
+    let jaw = 0.08 + 0.07 * abs(angle)
+    let closed = face(["arkit.jawOpen": jaw, "arkit.mouthClose": jaw - 0.02, "ParamAngleY": 20 * angle])
+    let recorded = nod.values(tick(i).0.with(closed), plain)
+    check(near(recorded[ids["ParamMouthOpenY"]!], 0), "legacy nod keeps lips together")
+    let pose = ExpressionEngine.synthesize(closed, [:], gain: 1, rounding: false)
+    check(pose["face.mouthOpen"] == 0 && pose["face.jawOpen"] == jaw, "nod preserves jaw, not false opening")
+  }
+  for angle: Float in [-20, 0, 20] {
+    let pose = ExpressionEngine.synthesize(["arkit.jawOpen": 0.45, "arkit.mouthClose": 0.05,
+      "ParamAngleY": angle], [:], gain: 1, rounding: false)
+    check(near(pose["face.mouthOpen"]!, 0.4), "speaking while nodding")
+  }
+  check(LipSync.lipOpening(jaw: 0.03, close: 0) == 0, "resting noise")
+  check(LipSync.lipOpening(jaw: 0.07, close: 0) > 0, "small deliberate opening")
   // A lost face does not take the voice with it.
   let unseen = try PoseEngine(model)
   var voiced = tick(0).0.with(audio)
