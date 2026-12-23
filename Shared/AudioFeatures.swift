@@ -199,8 +199,16 @@ struct VoiceProfile: Codable, Equatable {
 
   static func build(_ takes: [[VoiceFrame]]) -> Result<VoiceProfile, CalibrationIssue> {
     guard takes.count == Self.takes else { return .failure(.count(takes.count)) }
+    return validateGroups(takes).map { VoiceProfile(classes: $0) }
+  }
+
+  // Validate each completed group immediately, using the same rules as the final profile.
+  static func validateGroups(_ takes: [[VoiceFrame]]) -> Result<[VoiceStatistics], CalibrationIssue> {
+    guard !takes.isEmpty, takes.count <= Self.takes, takes.count % 3 == 0 else {
+      return .failure(.count(takes.count))
+    }
     var stats: [VoiceStatistics] = []
-    for i in 0..<6 {
+    for i in 0..<(takes.count / 3) {
       let group = (0..<3).map { takes[i * 3 + $0] }
       var levels: [Float] = []
       for (j, take) in group.enumerated() {
@@ -232,7 +240,7 @@ struct VoiceProfile: Codable, Equatable {
       stats.append(merged)
     }
     // Every repetition must match its own class's other repetitions, and no other class.
-    for i in 1...5 {
+    for i in 1..<stats.count {
       for j in 0..<3 {
         let index = i * 3 + j
         guard let sample = VoiceStatistics(takes[index]),
@@ -240,14 +248,14 @@ struct VoiceProfile: Codable, Equatable {
         else { return .failure(.invalid(index)) }
         let own = others.distance(sample.mean)
         guard own < 6 else { return .failure(.mixed(index)) }
-        for k in 1...5 where k != i {
+        for k in 1..<stats.count where k != i {
           guard stats[k].distance(sample.mean) > max(1, own * 1.3) else {
             return .failure(.mixed(index))
           }
         }
       }
     }
-    return .success(VoiceProfile(classes: stats))
+    return .success(stats)
   }
 
   /// Vowel posteriors scaled by confidence. They sum to the confidence; the rest is unknown.

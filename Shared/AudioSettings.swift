@@ -131,11 +131,18 @@ struct AudioDeviceSettings: View {
         VStack(alignment: .leading, spacing: 8) {
           Text(l.label == "無音" ? "無音を学習中" : "「\(Self.kana[l.label] ?? l.label)」を学習中")
             .font(.headline)
-          Text(
-            l.recording
-              ? l.label == "無音" ? "静かにしてください" : "「\(Self.kana[l.label] ?? l.label)」と発音してください"
-              : l.label == "無音" ? "声を出さずにお待ちください" : "まもなく「\(Self.kana[l.label] ?? l.label)」の録音を開始します"
-          ).font(.callout).foregroundStyle(.secondary)
+          Group {
+            if l.needsPause {
+              Text("いったん声を止めてください")
+            } else if l.label == "無音" {
+              Text("そのまま静かにしてください")
+            } else if l.progress > 0 {
+              Text("そのまま声を伸ばしてください")
+            } else {
+              Text("「\(Self.kana[l.label] ?? l.label)」と少し長めに発音してください")
+            }
+          }.font(.callout).foregroundStyle(.secondary)
+          if !l.hint.isEmpty { Text(l.hint).font(.caption).foregroundStyle(.orange) }
           ProgressView(value: l.recording ? l.progress : 0).progressViewStyle(.linear)
           ProgressView(value: l.level).progressViewStyle(.linear).tint(.green)
             .accessibilityLabel("学習中の入力レベル")
@@ -196,7 +203,7 @@ struct AudioDeviceSettings: View {
       } header: {
         Text("母音の学習")
       } footer: {
-        Text("この端末のマイクを選び、静かな状態と「ア」「イ」「ウ」「エ」「オ」の発音をそれぞれ3回ずつ収録してください。「適用」を押すと、音声の特徴を示す統計値だけをこの端末に保存します。")
+        Text("最初は静かにしてください。次に、表示された母音を1回ずつ区切って3回発音します。声が安定した部分を自動で切り取ります。「適用」を押すと、音声の特徴を示す統計値だけをこの端末に保存します。")
       }
     }
     .onAppear { model.appear() }

@@ -10,12 +10,31 @@ final class VoiceCalibration {
   private var frames: [VoiceFrame] = []
   private var open = false
 
-  var index: Int { takes.count }
+  private var retry: Int?
+  private var threshold: Float = -55
+  private var pause = 0
+  private(set) var needsPause = false
+  private(set) var hint = ""
+  var index: Int { retry ?? takes.count }
   var label: String { VoiceProfile.labels[min(index / 3, 5)] }
   var repetition: Int { min(index, VoiceProfile.takes - 1) % 3 + 1 }
   var recording: Bool { open }
   var progress: Float { Float(frames.count) / Float(Self.recorded) }
-  var complete: Bool { takes.count == VoiceProfile.takes }
+  var complete: Bool { index == VoiceProfile.takes }
+
+  // One sustained sound must never supply two repetitions.
+  func observePause(_ frame: VoiceFrame?) {
+    guard needsPause else { return }
+    if let frame, frame.valid, !frame.clipped, frame.db <= threshold || frame.pitch == nil {
+      pause += 1
+      if pause >= 15 { needsPause = false }
+    } else { pause = 0 }
+  }
+
+  func interruptTake() {
+    frames.removeAll(keepingCapacity: true)
+    pause = 0
+  }
 
   func beginTake() {
     frames.removeAll(keepingCapacity: true)
@@ -23,16 +42,73 @@ final class VoiceCalibration {
   }
   /// Appends one valid frame. Returns true when the take is complete.
   @discardableResult func ingest(_ f: VoiceFrame) -> Bool {
-    guard open, index < VoiceProfile.takes, f.valid else { return false }
+    guard open, index < VoiceProfile.takes else { return false }
+    guard f.valid, !f.clipped else {
+      interruptTake()
+      hint = f.clipped ? "音が割れています。少しマイクから離れてください" : ""
+      return false
+    }
+    let silence = index < 3
+    if silence {
+      guard f.db < -35 else {
+        interruptTake()
+        hint = "周囲が静かになるのを待っています"
+        return false
+      }
+    } else {
+      // Start only on voiced input. Tolerate brief pitch dropouts inside a vowel.
+      guard f.db > threshold, f.pitch != nil || !frames.isEmpty else {
+        if frames.count >= VoiceProfile.minimum + 2 * Self.trim {
+          return acceptSegment(silence: false)
+        }
+        if frames.count >= 10 { hint = "もう少し長く声を伸ばしてください" }
+        else if f.pitch != nil && f.db <= threshold { hint = "もう少し大きな声で発音してください" }
+        interruptTake()
+        return false
+      }
+    }
     frames.append(f)
+    if frames.count >= 10 { hint = "" }
     guard frames.count >= Self.recorded else { return false }
-    takes.append(Array(frames[Self.trim ..< Self.recorded - Self.trim]))
-    frames.removeAll(keepingCapacity: true)
+    return acceptSegment(silence: silence)
+  }
+
+  private func acceptSegment(silence: Bool) -> Bool {
+    let segment = Array(frames.dropFirst(Self.trim).dropLast(Self.trim))
+    interruptTake()
+    guard let stats = VoiceStatistics(segment) else { return false }
+    if !silence && (stats.deviation >= 8 || segment.compactMap(\.pitch).count < segment.count / 2) {
+      hint = "一定の声で、はっきり発音してください"
+      return false
+    }
+    if let retry { takes[retry] = segment } else { takes.append(segment) }
+    retry = nil
     open = false
+    needsPause = !silence
+    if takes.count % 3 == 0 {
+      switch VoiceProfile.validateGroups(takes) {
+      case .success(let groups):
+        threshold = max(-55, groups[0].db + 12)
+      case .failure(let issue):
+        // Keep all other slots, including later takes in the same group.
+        switch issue {
+        case .short(let i), .clipped(let i), .invalid(let i), .unevenSilence(let i),
+             .quiet(let i), .unsteady(let i), .unvoiced(let i), .mixed(let i):
+          retry = i
+        case .loudSilence, .count: retry = takes.count - 1
+        }
+        hint = silence ? "音が入った回だけ録り直します" : "母音を区別できなかった回だけ録り直します"
+      }
+    }
     return true
   }
   /// Discards every unfinished take.
   func cancel() {
+    retry = nil
+    threshold = -55
+    needsPause = false
+    pause = 0
+    hint = ""
     takes = []
     frames.removeAll(keepingCapacity: true)
     open = false

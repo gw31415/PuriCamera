@@ -16,6 +16,8 @@ struct AudioLearningState: Equatable {
   var recording: Bool
   var progress: Float
   var level: Float
+  var hint = ""
+  var needsPause = false
 }
 
 /// Live comparison for an unapplied learning result. Shown on this device only.
@@ -727,10 +729,7 @@ final class AudioCapture {
         onFeatures?(micros(pulled.center), [:], 0)
         // A callback may have stopped capture; nothing from the old generation follows.
         guard token == generation else { return }
-        if learning?.state.recording == true {
-          abandon("マイクの音声が途切れたため学習を中止しました")
-          return
-        }
+        if learning != nil { calibration.interruptTake() }
       }
       guard let extractor else { break }
       let measured = window.withUnsafeBufferPointer { extractor.measure($0.baseAddress!) }
@@ -747,9 +746,7 @@ final class AudioCapture {
     }
     if let l = learning {
       let time = now() - l.since
-      if l.state.recording, time > 3 {
-        abandon("音声を検出できませんでした。マイクを確認してもう一度学習してください")
-      } else if !l.state.recording, time > 5 {
+      if time > 5 {
         abandon("マイクの音声が届かないため学習を中止しました")
       }
     }
@@ -769,14 +766,17 @@ final class AudioCapture {
 
   private func learn(_ current: (token: UUID, state: AudioLearningState, since: Double), _ measured: VoiceFrame?) {
     var l = current
+    guard let measured else {
+      calibration.interruptTake()
+      return
+    }
+    l.since = now()  // Watchdog tracks missing input, not time spent waiting for speech.
     if l.state.recording {
-      guard let measured else { return }
-      l.state.level = max(l.state.level, unitAudio((measured.db + 60) / 50))
+      l.state.level = unitAudio((measured.db + 60) / 50)
       if calibration.ingest(measured) {
         l.state.recording = false
         l.state.progress = 0
         l.state.level = 0
-        l.since = now()
         if calibration.complete {
           conclude()
           return
@@ -786,11 +786,15 @@ final class AudioCapture {
       } else {
         l.state.progress = calibration.progress
       }
-    } else if now() - l.since >= 1 {
-      l.state.recording = true
-      l.since = now()
-      calibration.beginTake()
+    } else {
+      calibration.observePause(measured)
+      if !calibration.needsPause {
+        l.state.recording = true
+        calibration.beginTake()
+      }
     }
+    l.state.needsPause = calibration.needsPause
+    l.state.hint = calibration.hint
     learning = l
   }
 

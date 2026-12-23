@@ -344,7 +344,7 @@ do {
 
 do {
   let c = VoiceCalibration()
-  let frame = measure(Synth.vowel("A", seconds: 0.1, db: -22)).first!
+  let frame = learningTakes()[0][0]
   check(!c.ingest(frame), "ingest outside a take is ignored")
   check(c.label == "無音" && c.repetition == 1, "starts with silence")
   c.beginTake()
@@ -361,6 +361,39 @@ do {
   check(c.takes.count == 1 && c.progress == 0 && c.recording, "invalid frames do not count")
   c.cancel()
   check(c.takes.isEmpty && !c.recording && !c.complete, "cancel discards takes")
+
+  let detector = VoiceCalibration()
+  let samples = learningTakes()
+  func supply(_ take: Int) {
+    detector.beginTake()
+    for i in 0..<60 { detector.ingest(samples[take][min(i, samples[take].count - 1)]) }
+  }
+  let noisy = VoiceFrame(db: -37, pitch: nil, coefficients: frame.coefficients, clipped: false)
+  supply(0)
+  detector.beginTake()
+  for _ in 0..<60 { detector.ingest(noisy) }
+  supply(2)
+  check(detector.index == 1 && detector.takes.count == 3, "retry just the noisy middle take")
+  let retained = detector.takes[2]
+  supply(1)
+  check(detector.index == 3 && detector.takes[2] == retained, "preserve later quiet take")
+  detector.beginTake()
+  for _ in 0..<90 { detector.ingest(frame) }
+  check(detector.progress == 0 && detector.index == 3, "ignore quiet lead-in")
+  for f in samples[3].prefix(50) { detector.ingest(f) }
+  detector.ingest(frame)
+  check(detector.index == 4 && detector.needsPause, "accept trimmed vowel at speech endpoint")
+  for _ in 0..<100 { detector.observePause(samples[3][10]) }
+  check(detector.needsPause, "held vowel cannot start next take")
+  for _ in 0..<15 { detector.observePause(frame) }
+  check(!detector.needsPause, "brief pause arms next take")
+  detector.beginTake()
+  for f in samples[4].prefix(20) { detector.ingest(f) }
+  detector.ingest(frame)
+  check(detector.index == 4 && detector.progress == 0, "drop a short burst")
+  supply(4)
+  supply(5)
+  check(detector.index == 6, "advance after three usable vowels")
 
   let session = VoiceCalibration()
   let recorded = learningTakes()
