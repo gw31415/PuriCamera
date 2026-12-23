@@ -1,6 +1,6 @@
 {
   "name": "puricamera",
-  "version-string": "0.2.0",
+  "version-string": "0.2.1",
   "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e",
   "dependencies": ["openssl", "nlohmann-json", "pugixml"]
 }

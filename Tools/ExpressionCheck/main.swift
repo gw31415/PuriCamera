@@ -387,6 +387,15 @@ do {
 
 // MARK: §3 added motions
 
+for roll: Float in [-20, 20] {
+  var run = Run()
+  run.settings.intensity = 0
+  let values = run.step(face(["ParamAngleZ": roll])).values
+  check(near(values["ParamAngleZ", default: .nan], roll)
+    && near(values["ParamBodyAngleZ", default: .nan], roll * 0.25),
+    "body follows the sign of head roll")
+}
+
 do {
   var run = Run()
   run.settings.intensity = 0

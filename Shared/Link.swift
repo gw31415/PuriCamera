@@ -6,7 +6,16 @@ import Security
 let work = DispatchQueue(label: "dev.amas.PuriCamera.session", qos: .userInitiated)
 let port: NWEndpoint.Port = 49722
 let service = "_puricamera._tcp"
-func now() -> Double { ProcessInfo.processInfo.systemUptime }
+// Only elapsed time since this app started timing events may reach the peer.
+#if os(iOS)
+  let appTimeOrigin = ProcessInfo.processInfo.systemUptime
+  func now() -> Double {
+    let origin = appTimeOrigin
+    return ProcessInfo.processInfo.systemUptime - origin
+  }
+#else
+  func now() -> Double { ProcessInfo.processInfo.systemUptime }
+#endif
 let windowsService = "_puriwin._tcp"
 enum Desktop: String, CaseIterable {
   case mac = "Mac", windows = "Windows"

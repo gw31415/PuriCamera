@@ -7,8 +7,8 @@ settings:
   SWIFT_VERSION: '5.0'
   DEVELOPMENT_TEAM: P5X9736J6B
   CODE_SIGN_STYLE: Automatic
-  MARKETING_VERSION: '0.2.0'
-  CURRENT_PROJECT_VERSION: 40
+  MARKETING_VERSION: '0.2.1'
+  CURRENT_PROJECT_VERSION: 41
   ENABLE_USER_SCRIPT_SANDBOXING: YES
   HEADER_SEARCH_PATHS: $(SRCROOT)/Core
   GCC_PREPROCESSOR_DEFINITIONS: $(inherited) PSM_COMPAT_VERSION=0x05010000L
@@ -49,13 +49,14 @@ targets:
       properties:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleDevelopmentRegion: ja
         CFBundleDisplayName: PuriCamera
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSMotionUsageDescription: 端末の縦横に合わせて顔の向きを補正します。
-        NSCameraUsageDescription: 顔の動きを端末内で解析し、アバターに反映します。
+        NSCameraUsageDescription: 顔の向きや表情でアバターを動かします。実写は保存・送信せず、Macで描画するときは表情の数値を送ります。
         NSMicrophoneUsageDescription: 音声連動を有効にしたときに声から口の動きを推定します。音声自体は保存・送信しません。
-        NSLocalNetworkUsageDescription: 登録したMacに表情またはアバター映像を、Windowsにアバター映像を送ります。
+        NSLocalNetworkUsageDescription: 登録したパソコンを探してアバター映像を送ります。Macとは表情の数値やモデル、背景、設定もやり取りします。
         NSBonjourServices: [_puricamera._tcp, _puriwin._tcp]
   PuriCameraPhoneUITests:
     type: bundle.ui-testing
@@ -104,8 +105,8 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: dev.amas.PuriCamera.macOS.Camera
       # Version independently of the host. Bump only for camera extension releases.
-      CURRENT_PROJECT_VERSION: 40
-      MARKETING_VERSION: '0.2.0'
+      CURRENT_PROJECT_VERSION: 41
+      MARKETING_VERSION: '0.2.1'
       PRODUCT_NAME: dev.amas.PuriCamera.macOS.Camera
       SKIP_INSTALL: YES
     info:

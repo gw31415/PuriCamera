@@ -88,11 +88,12 @@ struct RotationFilter {
     return simd_normalize(simd_quatf(angle: z, axis: SIMD3<Float>(0, 0, 1)) * pose)
   }
 
-  /// Head angles in degrees relative to `center`: x yaw, y pitch (positive looks up), z roll.
+  /// Model angles relative to `center` in degrees. Positive pitch looks up.
+  /// Face and body use clockwise-positive roll, opposite to camera-space Z.
   static func angles(_ orientation: simd_quatf, center: simd_quatf) -> SIMD3<Float> {
     let m = simd_float3x3(orientation * center.inverse)
     return SIMD3<Float>(
       atan2(m.columns.2.x, m.columns.2.z), asin(max(-1, min(1, m.columns.2.y))),
-      atan2(m.columns.0.y, m.columns.1.y)) * (180 / Float.pi)
+      -atan2(m.columns.0.y, m.columns.1.y)) * (180 / Float.pi)
   }
 }

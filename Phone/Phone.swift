@@ -36,7 +36,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       guard let data else { return }
       let g = data.gravity
       let rate = data.rotationRate.z
-      let t = data.timestamp
+      let t = data.timestamp - appTimeOrigin
       work.async { [weak self] in
         guard let self, self.generation == token else { return }
         self.rotation.update(x: g.x, y: g.y, rate: rate, time: t)
@@ -544,7 +544,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     // ARKit can omit the end of an interruption; the first new frame stands in for it.
     if interrupted { Microphone.shared.refresh(retry: false) }
     let time = now()
-    let capture = captureClock.align(frame.timestamp, now: time)
+    let capture = captureClock.align(frame.timestamp - appTimeOrigin, now: time)
     guard let a = frame.anchors.lazy.compactMap({ $0 as? ARFaceAnchor }).first(where: { $0.isTracked })
     else {
       tracking.faceMissing()
@@ -906,10 +906,7 @@ private struct PhonePreview: View {
 
   var body: some View {
     ZStack {
-      Color.black.ignoresSafeArea()
-      if showPreview {
-        Monitor(fullScreen: true).ignoresSafeArea()
-      }
+      Color.clear
       if state.registering {
         ScrollView {
           PairControls(flow: state.flow, saved: state.code, forget: state.forget).padding()
@@ -957,6 +954,17 @@ private struct PhonePreview: View {
         }.labelStyle(.iconOnly).buttonStyle(.plain).background(.regularMaterial, in: Capsule())
           .padding(.bottom, 8)
       }
+    }
+    // The picture uses the entire display. Only controls should inherit safe-area insets.
+    .background {
+      Color.black.overlay {
+        if showPreview {
+          Monitor(fullScreen: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("アバターのプレビュー")
+            .accessibilityIdentifier("avatar-preview")
+        }
+      }.ignoresSafeArea()
     }
     .foregroundStyle(.white)
     .environment(\.colorScheme, .dark)
@@ -1008,6 +1016,15 @@ private struct PhonePreview: View {
           }
           Section("\(state.desktop.rawValue)とのペアリング") {
             PairControls(flow: state.flow, saved: state.code, forget: state.forget)
+          }
+          Section("このアプリについて") {
+            NavigationLink("プライバシーポリシー") {
+              AppDocument(resource: "Privacy").navigationTitle("プライバシーポリシー")
+            }
+            NavigationLink("ライセンス") {
+              AppDocument(resource: "Notices").navigationTitle("ライセンス")
+            }
+            SwiftUI.Link("サポート", destination: URL(string: "https://gw31415.github.io/PuriCamera/")!)
           }
         }.navigationTitle("設定").navigationBarTitleDisplayMode(.inline).toolbar {
           ToolbarItem(placement: .confirmationAction) { Button("閉じる") { settings = false } }
@@ -1157,5 +1174,20 @@ private struct PhoneBackgroundControls: View {
         }
       }
     }.disabled(studio.backgroundBusy)
+  }
+}
+
+private struct AppDocument: View {
+  let resource: String
+  var body: some View {
+    ScrollView {
+      if let url = Bundle.main.url(forResource: resource, withExtension: "txt"),
+        let text = try? String(contentsOf: url, encoding: .utf8)
+      {
+        Text(verbatim: text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
+      } else {
+        Text("文書を読み込めませんでした。")
+      }
+    }
   }
 }

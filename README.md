@@ -6,7 +6,7 @@ PuriCamera は iPhone で表情や顔の向きを読み取り、Live2D アバタ
 | :---: | :---: |
 | ![正面を向いた標準モデルの Arch-chan](docs/images/arch-chan-front.png) | ![首を傾けた Arch-chan](docs/images/arch-chan-tilt.png) |
 
-[リリース一覧](https://github.com/gw31415/PuriCamera/releases) · [操作ガイド](docs/guide.md) · [Mac・iPhone のビルド](docs/development.md) · [Windows のビルド](Windows/README.md)
+[サポート](https://gw31415.github.io/PuriCamera/) · [プライバシー](https://gw31415.github.io/PuriCamera/privacy/) · [リリース一覧](https://github.com/gw31415/PuriCamera/releases) · [操作ガイド](docs/guide.md) · [Mac・iPhone のビルド](docs/development.md) · [Windows のビルド](Windows/README.md)
 
 ## まず iPhone で試す
 
@@ -29,7 +29,7 @@ flowchart LR
 | | Mac | Windows |
 | --- | --- | --- |
 | 対応環境 | Apple Silicon、macOS 14.4 以上 | Windows 11 x64 |
-| v0.2.0 をダウンロード | [PuriCamera-macos-arm64.zip](https://github.com/gw31415/PuriCamera/releases/download/v0.2.0/PuriCamera-macos-arm64.zip) | [PuriCameraSetup.exe](https://github.com/gw31415/PuriCamera/releases/download/v0.2.0/PuriCameraSetup.exe) |
+| v0.2.1 をダウンロード | [PuriCamera-macos-arm64.zip](https://github.com/gw31415/PuriCamera/releases/download/v0.2.1/PuriCamera-macos-arm64.zip) | [PuriCameraSetup.exe](https://github.com/gw31415/PuriCamera/releases/download/v0.2.1/PuriCameraSetup.exe) |
 | インストール | ZIP を展開し、アプリを `/Applications` に移動 | インストーラーを実行 |
 | USB に必要なもの | `brew install libusbmuxd` | Apple デバイスアプリ |
 | ワイヤレス | 同じ Wi-Fi またはピア間 Wi-Fi | 同一 LAN。PC は有線でも可 |

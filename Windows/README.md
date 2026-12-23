@@ -1,4 +1,4 @@
-# PuriCamera for Windows 11 x64 · 0.2.0
+# PuriCamera for Windows 11 x64 · 0.2.1
 
 [Releases](https://github.com/gw31415/PuriCamera/releases) の **PuriCameraSetup.exe** が Windows 用インストーラーです。iPhone で描画したアバター映像を受信して、Windows の仮想カメラに出力します。OBS、Python、.NET は不要です。
 
@@ -31,7 +31,7 @@
 | 実行方法 | 成果物 |
 | --- | --- |
 | **Run workflow** で `main` を選択 | Actions の `PuriCamera-Windows-x64` に保存。Release の変更なし |
-| `v0.2.0` 形式のタグを push、またはそのタグで手動実行 | 同じタグの Release にインストーラーと SHA-256 を添付 |
+| `v0.2.1` 形式のタグを push、またはそのタグで手動実行 | 同じタグの Release にインストーラーと SHA-256 を添付 |
 
 タグの番号は `vcpkg.json` の `version-string` に合わせます。タグで再実行すると同名の Windows ファイルを差し替えます。
 

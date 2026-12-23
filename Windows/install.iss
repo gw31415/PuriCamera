@@ -1,5 +1,5 @@
 #ifndef AppSemVer
-  #define AppSemVer "0.2.0"
+  #define AppSemVer "0.2.1"
 #endif
 [Setup]
 AppId=PuriCamera.Native

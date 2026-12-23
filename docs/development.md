@@ -6,7 +6,7 @@
 
 Mac で Xcode 27.2 と XcodeGen を用意する。PuriCamera は iOS 17.4 以上、macOS 14.4 以上で Apple Silicon と Metal ツールチェーンを想定している。
 
-1. [v0.2.0 のソースコード（ZIP）](https://github.com/gw31415/PuriCamera/archive/refs/tags/v0.2.0.zip)を展開する。ターミナルで展開先の `project.yml` があるフォルダに移動し、 `xcodegen generate` を実行し、`PuriCamera.xcodeproj` を Xcode で開く。
+1. [v0.2.1 のソースコード（ZIP）](https://github.com/gw31415/PuriCamera/archive/refs/tags/v0.2.1.zip)を展開する。ターミナルで展開先の `project.yml` があるフォルダに移動し、 `xcodegen generate` を実行し、`PuriCamera.xcodeproj` を Xcode で開く。
 2. ターゲット `PuriCameraPhone` の「Signing & Capabilities」で自分の開発チームを選ぶ。必要に応じて自分のチームで署名できる Bundle ID に変更する。
 3. TrueDepth 対応の iPhone 実機を接続し、スキーム `PuriCameraPhone` と接続した iPhone を選び、Run でインストールする。
 
