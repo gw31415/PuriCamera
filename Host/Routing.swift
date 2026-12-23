@@ -260,30 +260,52 @@ struct RenderSelector {
   private var previous: Mode?
   // Don't move back just because the idle renderer no longer reports expensive frames.
   private var slowPhone: Bool?
+  private var degradedSince: Double?
+  private var avoidVideoUntil = 0.0
 
   mutating func shouldSwitch(at time: Double, mode: Mode, remote: RenderHealth, heat: Int,
-                             gpu: Double, load: MacLoad) -> Bool {
+                             gpu: Double, load: MacLoad, receivedFPS: Double) -> Bool {
     let process = ProcessInfo.processInfo
     let local = RenderHealth(battery: macBattery(), lowPower: process.isLowPowerModeEnabled,
                              renderMS: gpu)
     return evaluate(at: time, mode: mode, mac: local, phone: remote,
                     macHot: process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue,
                     phoneHot: heat >= ProcessInfo.ThermalState.serious.rawValue,
-                    cpuBusy: load.cpuBusy(), memoryBusy: load.memoryBusy)
+                    cpuBusy: load.cpuBusy(), memoryBusy: load.memoryBusy, receivedFPS: receivedFPS)
   }
 
   mutating func evaluate(at time: Double, mode: Mode, mac: RenderHealth, phone: RenderHealth,
                          macHot: Bool = false, phoneHot: Bool = false,
-                         cpuBusy: Bool = false, memoryBusy: Bool = false) -> Bool {
+                         cpuBusy: Bool = false, memoryBusy: Bool = false, receivedFPS: Double? = nil) -> Bool {
     guard time >= retryAfter else { return false }
     defer { last = time; previous = mode }
     if previous != mode || time - last > 3 { since = nil }
     if previous?.usb != mode.usb || time - last > 30 { slowPhone = nil }
+    if previous?.usb != mode.usb || time - last > 30 { avoidVideoUntil = 0 }
+    // Delivered frame rate includes encoding and transport, not just link capacity.
+    if previous != mode || time - last > 3 || !mode.phone || (receivedFPS ?? 30) >= 20 {
+      degradedSince = nil
+    }
+    if mode.phone, let receivedFPS, receivedFPS < 20 {
+      degradedSince = degradedSince ?? time
+    }
     if macHot || phoneHot {
       since = nil
       guard macHot != phoneHot, mode.phone == phoneHot else { return false }
       cooldown = time + 30
       return true
+    }
+
+    if let degradedSince, time - degradedSince >= 5, time >= cooldown {
+      self.degradedSince = nil
+      since = nil
+      avoidVideoUntil = time + 60
+      cooldown = time + 30
+      return true
+    }
+    if !mode.phone && time < avoidVideoUntil {
+      since = nil
+      return false
     }
 
     let overBudget = (mode.phone ? phone : mac).renderMS > 1000.0 / 30

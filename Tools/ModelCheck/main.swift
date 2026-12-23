@@ -799,14 +799,16 @@ do {
   let avatar = try Avatar(ModelFile(ModelFile.standard))
   for preview in [true, false] {
     let renderer = try Renderer(avatar, preview: preview)
-    func corner(_ image: CameraBackground?) -> UInt8 {
-      guard let frame = renderer.draw(avatar.base, background: image) else { return 0 }
+    func corner(_ frame: CVPixelBuffer?) -> UInt8 {
+      guard let frame else { return 0 }
       CVPixelBufferLockBaseAddress(frame, .readOnly)
       defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
       return CVPixelBufferGetBaseAddress(frame)!.load(fromByteOffset: 2, as: UInt8.self)
     }
+    let first = renderer.draw(avatar.base, background: background)
+    let second = renderer.draw(avatar.base)
     check(
-      corner(background) > 240 && (28...34).contains(corner(nil)),
+      corner(first) > 240 && (28...34).contains(corner(second)),
       "background upright and removable, preview=\(preview)")
   }
 }

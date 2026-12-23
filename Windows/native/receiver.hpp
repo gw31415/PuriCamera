@@ -153,7 +153,7 @@ struct Controller {
             say(auth ? L"認証失敗。配信先を確認して再試行してください" : L"再接続中");
     }
     void registerPhone(stop_token stop) {
-        say(L"iPhoneでWindowsのペアリングを開始してください");
+        say(L"iPhoneの設定で配信先を「Windows」にして「ペアリング」を押してください");
         auto until = Clock::now() + 90s;
         while (!stop.stop_requested() && enabled && command == Nothing && Clock::now() < until) {
             this_thread::sleep_for(200ms);
@@ -315,7 +315,7 @@ struct Controller {
             say(L"登録鍵を読み込めません");
         }
         int route = mode;
-        say(key.empty() ? L"ペアリングしてください" : L"iPhoneを探索中");
+        say(key.empty() ? L"USBまたは同一LANでiPhoneと接続し、両方で「ペアリング」を押してください" : L"iPhoneを探索中");
         while (!stop.stop_requested()) {
             this_thread::sleep_for(5ms);
             try {
@@ -338,7 +338,7 @@ struct Controller {
                         continue;
                     }
                     say(!enabled      ? L"停止中"
-                        : key.empty() ? L"ペアリングしてください"
+                        : key.empty() ? L"USBまたは同一LANでiPhoneと接続し、両方で「ペアリング」を押してください"
                                       : L"iPhoneを探索中");
                 }
                 if (!enabled || key.empty()) {

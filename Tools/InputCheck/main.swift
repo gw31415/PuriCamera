@@ -1,3 +1,4 @@
+import CoreMedia
 @testable import PuriCamera
 import Foundation
 
@@ -171,9 +172,15 @@ do {
 
   let streaming = Path(Mode())
   precondition(streaming.canDiscardCandidate)
-  streaming.waiting = 1
+  streaming.waiting = 1_000_000
+  let early = CMTime(value: 1299, timescale: 1000)
+  let retry = CMTime(value: 1300, timescale: 1000)
+  precondition(!streaming.allowsFrame(from: streaming, at: early))
+  precondition(!streaming.allowsFrame(from: idle, at: retry))
+  precondition(streaming.allowsFrame(from: streaming, at: retry))
   precondition(!streaming.canDiscardCandidate)
   streaming.commitSent = true
+  precondition(!streaming.allowsFrame(from: streaming, at: retry))
   precondition(!streaming.canDiscardCandidate)
   streaming.waiting = nil
   precondition(!streaming.canDiscardCandidate)

@@ -12,6 +12,7 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
   var latest: CVPixelBuffer?
   var stamp = CMTime.invalid
   var pending = false
+  var outputStart = CMTime.invalid
   var timer: DispatchSourceTimer?
   var slate: CVPixelBuffer?
   func setup() throws {
@@ -32,6 +33,7 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
   }
   func outputChanged() {
     if output.users == 0 {
+      outputStart = .invalid
       timer?.cancel()
       timer = nil
       latest = nil
@@ -39,40 +41,57 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
       return
     }
     guard timer == nil else { return }
+    outputStart = hostClock()
     let timer = DispatchSource.makeTimerSource(queue: serial)
     self.timer = timer
     timer.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
     timer.setEventHandler { [weak self] in self?.tick() }
     timer.resume()
   }
-  func tick() {
-    let t = hostClock()
-    if input.users > 0, let client = input.client, !pending {
-      pending = true
-      let epoch = input.epoch
-      input.stream.consumeSampleBuffer(from: client) { [weak self] b, n, _, _, _ in
-        serial.async {
-          guard let self, self.input.epoch == epoch else { return }
-          self.pending = false
-          guard let b else { return }
-          let pts = b.presentationTimeStamp
-          let now = hostClock()
-          self.input.stream.notifyScheduledOutputChanged(
-            CMIOExtensionScheduledOutput(
-              sequenceNumber: n, hostTimeInNanoseconds: UInt64(now.seconds * 1e9)))
-          guard let im = b.imageBuffer, CVPixelBufferGetWidth(im) == 1280,
-            CVPixelBufferGetHeight(im) == 720,
-            CVPixelBufferGetPixelFormatType(im) == kCVPixelFormatType_32BGRA, pts.isNumeric,
-            pts <= now, (now - pts).seconds < 0.25, !self.stamp.isValid || pts > self.stamp
-          else { return }
-          self.latest = im
-          self.stamp = pts
-          self.input.stream.notifyPropertiesChanged([
-            receipt: CMIOExtensionPropertyState(value: self.input.ack)
-          ])
+  func consume() {
+    guard output.users > 0, input.users > 0, let client = input.client, !pending else { return }
+    pending = true
+    let epoch = input.epoch
+    input.stream.consumeSampleBuffer(from: client) { [weak self] b, n, _, _, error in
+      serial.async {
+        guard let self, self.input.epoch == epoch else { return }
+        self.pending = false
+        guard self.output.users > 0, error == nil else { return }
+        guard let b else {
+          // Some sinks return nil immediately. Poll only during active delivery.
+          if self.stamp.isValid, (hostClock() - self.stamp).seconds < 0.25 {
+            self.pending = true
+            serial.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in
+              guard let self, self.input.epoch == epoch else { return }
+              self.pending = false
+              self.consume()
+            }
+          }
+          return
         }
+        // Drain queued frames even if the one just consumed was stale.
+        defer { self.consume() }
+        let pts = b.presentationTimeStamp
+        let now = hostClock()
+        self.input.stream.notifyScheduledOutputChanged(
+          CMIOExtensionScheduledOutput(
+            sequenceNumber: n, hostTimeInNanoseconds: UInt64(now.seconds * 1e9)))
+        guard let im = b.imageBuffer, CVPixelBufferGetWidth(im) == 1280,
+          CVPixelBufferGetHeight(im) == 720,
+          CVPixelBufferGetPixelFormatType(im) == kCVPixelFormatType_32BGRA,
+          acceptsFrame(pts, since: self.outputStart, after: self.stamp, now: now)
+        else { return }
+        self.latest = im
+        self.stamp = pts
+        self.input.stream.notifyPropertiesChanged([
+          receipt: CMIOExtensionPropertyState(value: self.input.ack)
+        ])
       }
     }
+  }
+  func tick() {
+    consume()
+    let t = hostClock()
     // Reject stale arrivals above, but keep showing the last good avatar during jitter.
     // Closing the sink calls reset() immediately. A stalled client times out separately.
     if stamp.isValid, (t - stamp).seconds > 3.0 { latest = nil }
@@ -190,6 +209,7 @@ final class Stream: NSObject, CMIOExtensionStreamSource {
   func startStream() throws {
     users += 1
     changed()
+    if sink { owner?.consume() }
   }
   func stopStream() throws {
     users = max(0, users - 1)

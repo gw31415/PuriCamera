@@ -21,3 +21,9 @@ func sample(_ image: CVPixelBuffer, _ pts: CMTime) -> CMSampleBuffer? {
 let receipt = CMIOExtensionProperty(rawValue: "4cc_l2ok_glob_0000")
 
 let demand = CMIOExtensionProperty(rawValue: "4cc_l2dm_glob_0000")
+
+// A consume request can span a viewer restart. Judge the frame, not the request.
+func acceptsFrame(_ pts: CMTime, since start: CMTime, after last: CMTime, now: CMTime) -> Bool {
+  start.isNumeric && pts.isNumeric && pts >= start && pts <= now
+    && (now - pts).seconds < 0.25 && (!last.isValid || pts > last)
+}

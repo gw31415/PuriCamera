@@ -429,7 +429,7 @@ final class Tracker: NSObject, ARSessionDelegate {
             || String(data: p.image ?? Data(), encoding: .utf8)?.split(separator: ",").contains(
               Substring(hash)) == true
         else {
-          self.status("Macにもあるモデルを選んでください")
+          self.status("PCにもあるモデルを選んでください")
           link.send(Packet(kind: "mismatch"))
           return
         }
@@ -450,7 +450,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         }
         self.status(
           self.paused.contains(id)
-            ? "PCに接続済み" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "表情データをMacに送信中")
+            ? "PCに接続済み" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "表情データをPCに送信中")
         link.send(Packet(kind: "ack", id: p.id, capabilities: .local))
       }
     }
@@ -945,8 +945,8 @@ private struct PhonePreview: View {
           }.disabled(state.calibration == "正面を確認中")
           PhoneBackgroundControls(floating: true)
           if state.code.isEmpty {
-            Button { state.flow.begin() } label: {
-              Label("ペアリング", systemImage: "link").frame(width: 44, height: 44)
+            Button { settings = true } label: {
+              Label("PCとペアリング", systemImage: "link").labelStyle(.titleAndIcon).font(.caption).padding(.horizontal, 8).frame(minHeight: 44)
             }
           } else {
             ConnectionButton(state: state).frame(width: 44, height: 44)
@@ -977,9 +977,12 @@ private struct PhonePreview: View {
             Picker("配信先", selection: Binding(get: { state.desktop }, set: state.select)) {
               ForEach(Desktop.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.disabled(state.registering)
+            if state.code.isEmpty {
+              PairControls(flow: state.flow, saved: state.code, forget: state.forget)
+            }
             if state.desktop == .windows {
               Text(state.message)
-              Text("Windows側でUSB・LANを選択します。Macの登録は保持されます。")
+              Text("WindowsではiPhoneが描画します。PC側の「自動」は接続方法（USB優先）の設定です。Macの登録は保持されます。")
                 .font(.caption).foregroundStyle(.secondary)
               Text("配信中はこの画面を前面に保ってください。")
                 .font(.caption).foregroundStyle(.secondary)
@@ -988,14 +991,9 @@ private struct PhonePreview: View {
                 route: Binding(get: { state.route }, set: { state.choose($0, phone: state.choice) }),
                 phone: Binding(get: { state.choice }, set: { state.choose(state.route, phone: $0) }))
               StreamingHint()
-            } else if state.code.isEmpty {
-              Button("ペアリング") { state.flow.begin() }
-                .disabled(state.registering)
-              Text("Macに接続すると、描画する端末と接続方法を選べます。")
-                .font(.caption).foregroundStyle(.secondary)
-            } else {
+            } else if !state.code.isEmpty {
               Text(state.message)
-              Text("Macに接続すると、描画する端末と接続方法を選べます。")
+              Text("PCに接続すると、描画する端末と接続方法を選べます。")
                 .font(.caption).foregroundStyle(.secondary)
             }
             if !state.code.isEmpty && !state.registering { ConnectionButton(state: state) }
@@ -1014,8 +1012,10 @@ private struct PhonePreview: View {
               }
             }
           }
-          Section("\(state.desktop.rawValue)とのペアリング") {
-            PairControls(flow: state.flow, saved: state.code, forget: state.forget)
+          if !state.code.isEmpty {
+            Section("\(state.desktop.rawValue)とのペアリング") {
+              PairControls(flow: state.flow, saved: state.code, forget: state.forget)
+            }
           }
           Section("このアプリについて") {
             NavigationLink("プライバシーポリシー") {

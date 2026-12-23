@@ -42,7 +42,7 @@ struct StreamingModelRow: View {
 
 struct StreamingHint: View {
   var body: some View {
-    Text("Macの通話・配信アプリで、カメラとして「PuriCamera」を選んでください。")
+    Text("PCの通話・配信アプリで、カメラとして「PuriCamera」を選んでください。")
       .font(.caption).foregroundStyle(.secondary)
   }
 }
@@ -63,7 +63,7 @@ struct RoutePicker: View {
         Text("描画する端末")
         Picker("描画する端末", selection: $phone) {
           Text("自動").tag(Bool?.none)
-          Text("Mac").tag(Bool?.some(false))
+          Text("PC").tag(Bool?.some(false))
           Text("iPhone").tag(Bool?.some(true))
         }
       }
@@ -74,7 +74,7 @@ struct RoutePicker: View {
         }
       }
     }.font(.callout).pickerStyle(.segmented).labelsHidden()
-    Text("アバターの映像を作る端末を選びます。「自動」では端末の温度や電源の状態、接続方法に応じて切り替わります。")
+    Text("アバターの映像を作る端末を選びます。「自動」では温度や電源、処理負荷、接続方法を考慮します。iPhoneの映像が届く速度が落ち続けると、転送量の少ないPC描画を優先します。")
       .font(.caption).foregroundStyle(.secondary)
   }
 }
@@ -768,5 +768,5 @@ struct StudioAlert: ViewModifier {
   }
 }
 extension Mode {
-  var label: String { (phone ? "iPhone描画" : "Mac描画") + "・" + (usb ? "USB" : "ワイヤレス") }
+  var label: String { (phone ? "iPhone描画" : "PC描画") + "・" + (usb ? "USB" : "ワイヤレス") }
 }

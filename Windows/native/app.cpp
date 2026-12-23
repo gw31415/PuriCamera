@@ -28,7 +28,8 @@ HMENU controls(bool tray) {
                     controller.preview ? L"プレビューを閉じる" : L"プレビューを開く");
     AppendMenuW(m, MF_STRING, Enroll, L"iPhoneをペアリング…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, Auto, L"自動（USB優先）");
+    AppendMenuW(m, MF_STRING | MF_DISABLED, 0, L"描画する端末：iPhone（固定）");
+    AppendMenuW(m, MF_STRING, Auto, L"接続方法：自動（USB優先）");
     AppendMenuW(m, MF_STRING, Usb, L"USBのみ");
     AppendMenuW(m, MF_STRING, Lan, L"同一LANのみ");
     CheckMenuRadioItem(m, Auto, Lan, Auto + controller.mode.load(), MF_BYCOMMAND);

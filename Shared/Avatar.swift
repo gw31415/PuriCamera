@@ -8,16 +8,6 @@ struct Failure: LocalizedError {
   init(_ message: String) { self.message = message }
   var errorDescription: String? { message }
 }
-func pixel(_ width: Int, _ height: Int) -> CVPixelBuffer? {
-  var b: CVPixelBuffer?
-  CVPixelBufferCreate(
-    nil, width, height, kCVPixelFormatType_32BGRA,
-    [
-      kCVPixelBufferMetalCompatibilityKey: true,
-      kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary,
-    ] as CFDictionary, &b)
-  return b
-}
 final class Arena {
   let bytes: UnsafeMutableRawPointer
   init(_ size: Int) { bytes = .allocate(byteCount: size, alignment: 64) }
@@ -165,6 +155,13 @@ final class CameraBackground {
 }
 
 final class Renderer {
+  private struct Mesh {
+    let positions, uvs, indices: MTLBuffer
+  }
+  private let pool: CVPixelBufferPool
+  private var meshes: [Mesh?]
+  // Bound persistent allocations for models with many alternate outfits.
+  private var remainingMeshBytes = 32 * 1024 * 1024
   private var background: CameraBackground?
   private var backdrop: MTLTexture?
   private(set) var gpuTime = 0.0
@@ -177,6 +174,17 @@ final class Renderer {
     width = preview ? 640 : 1280
     height = preview ? 360 : 720
     self.avatar = avatar
+    meshes = Array(repeating: nil, count: Int(csmGetDrawableCount(avatar.model)))
+    var buffers: CVPixelBufferPool?
+    let attributes: [CFString: Any] = [
+      kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferMetalCompatibilityKey: true,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary,
+    ]
+    guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &buffers) == kCVReturnSuccess,
+      let buffers else { throw Failure("描画バッファの作成に失敗しました") }
+    pool = buffers
     guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else {
       throw Failure("Metal が使えません")
     }
@@ -210,8 +218,9 @@ final class Renderer {
   }
   func draw(_ values: [Float], background: CameraBackground? = nil) -> CVPixelBuffer? {
     let p = avatar.model
+    var buffer: CVPixelBuffer?
     guard values.count == avatar.count, values.allSatisfy({ $0.isFinite }),
-      let b = pixel(width, height),
+      CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let b = buffer,
       let cache, let cb = queue.makeCommandBuffer()
     else { return nil }
     for i in values.indices { csmGetParameterValues(p)[i] = values[i] }
@@ -233,27 +242,42 @@ final class Renderer {
     }
     let flags = csmGetDrawableConstantFlags(p)!
     let order = csmGetDrawableRenderOrders(p)!
-    func mesh(_ i: Int, _ enc: MTLRenderCommandEncoder?, _ clip: Float, _ masking: Bool) {
+    func mesh(_ i: Int, _ enc: MTLRenderCommandEncoder, _ clip: Float, _ masking: Bool) {
       let n = Int(csmGetDrawableVertexCounts(p)[i])
       let k = Int(csmGetDrawableIndexCounts(p)[i])
       let ti = Int(csmGetDrawableTextureIndices(p)[i])
-      guard let enc, flags[i] & 3 != 3, n > 0, k > 0, textures.indices.contains(ti),
-        let pos = csmGetDrawableVertexPositions(p)[i], let uv = csmGetDrawableVertexUvs(p)[i],
-        let ix = csmGetDrawableIndices(p)[i], let vb = device.makeBuffer(bytes: pos, length: n * 8),
-        let ub = device.makeBuffer(bytes: uv, length: n * 8),
-        let ib = device.makeBuffer(bytes: ix, length: k * 2)
+      guard flags[i] & 3 != 3, n > 0, k > 0, textures.indices.contains(ti),
+        let pos = csmGetDrawableVertexPositions(p)[i]
       else { return }
+      let buffers: Mesh
+      if let cached = meshes[i] {
+        buffers = cached
+      } else {
+        guard let uv = csmGetDrawableVertexUvs(p)[i], let ix = csmGetDrawableIndices(p)[i],
+          let vb = device.makeBuffer(length: n * 8, options: .storageModeShared),
+          let ub = device.makeBuffer(bytes: uv, length: n * 8),
+          let ib = device.makeBuffer(bytes: ix, length: k * 2)
+        else { return }
+        buffers = Mesh(positions: vb, uvs: ub, indices: ib)
+        let bytes = vb.allocatedSize + ub.allocatedSize + ib.allocatedSize
+        if bytes <= remainingMeshBytes {
+          meshes[i] = buffers
+          remainingMeshBytes -= bytes
+        }
+      }
+      // Topology is fixed. The previous draw waits for GPU completion before reuse.
+      buffers.positions.contents().copyMemory(from: pos, byteCount: n * 8)
       var s = avatar.scale
       var opt = SIMD2<Float>(masking ? 1 : csmGetDrawableOpacities(p)[i], clip)
       enc.setRenderPipelineState(states[masking ? 0 : Int(flags[i] & 3) % 3])
-      enc.setVertexBuffer(vb, offset: 0, index: 0)
-      enc.setVertexBuffer(ub, offset: 0, index: 1)
+      enc.setVertexBuffer(buffers.positions, offset: 0, index: 0)
+      enc.setVertexBuffer(buffers.uvs, offset: 0, index: 1)
       enc.setVertexBytes(&s, length: 16, index: 2)
       enc.setFragmentTexture(textures[ti], index: 0)
       enc.setFragmentTexture(masking ? textures[ti] : mask, index: 1)
       enc.setFragmentBytes(&opt, length: 8, index: 0)
       enc.drawIndexedPrimitives(
-        type: .triangle, indexCount: k, indexType: .uint16, indexBuffer: ib, indexBufferOffset: 0)
+        type: .triangle, indexCount: k, indexType: .uint16, indexBuffer: buffers.indices, indexBufferOffset: 0)
     }
     if self.background !== background {
       self.background = background
@@ -265,20 +289,25 @@ final class Renderer {
       blit.endEncoding()
       clear = false
     }
-    var e = begin(target, clear)
+    guard var e = begin(target, clear) else { return nil }
+    // Only a mask pass writes this texture. Inversion is applied by the reader.
+    var currentMask = UnsafeBufferPointer<Int32>(start: nil, count: 0)
     for i in (0..<Int(csmGetDrawableCount(p))).sorted(by: { order[$0] < order[$1] })
     where csmGetDrawableDynamicFlags(p)[i] & 1 != 0 {
       let count = Int(csmGetDrawableMaskCounts(p)[i])
-      if count > 0 {
-        e?.endEncoding()
-        let m = begin(mask, true)
-        for j in 0..<count { mesh(Int(csmGetDrawableMasks(p)[i]![j]), m, 0, true) }
-        m?.endEncoding()
-        e = begin(target, false)
+      let sources = UnsafeBufferPointer(start: csmGetDrawableMasks(p)[i], count: count)
+      if count > 0 && !currentMask.elementsEqual(sources) {
+        e.endEncoding()
+        guard let m = begin(mask, true) else { return nil }
+        for source in sources { mesh(Int(source), m, 0, true) }
+        currentMask = sources
+        m.endEncoding()
+        guard let next = begin(target, false) else { return nil }
+        e = next
       }
       mesh(i, e, count == 0 ? 0 : (flags[i] & 8 == 0 ? 1 : -1), false)
     }
-    e?.endEncoding()
+    e.endEncoding()
     cb.commit()
     cb.waitUntilCompleted()
     gpuTime = max(0, cb.gpuEndTime - cb.gpuStartTime) * 1000

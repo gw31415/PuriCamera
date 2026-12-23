@@ -467,6 +467,18 @@ func checkRenderSelection() throws {
       }
     }
   }
+  var delivery = RenderSelector()
+  let videoMode = Mode(phone: true, usb: true)
+  for second in 0...9 {
+    try check(delivery.evaluate(at: Double(second), mode: videoMode, mac: plugged, phone: plugged,
+                                receivedFPS: second == 3 ? 30 : 15) == (second == 9),
+              "only sustained poor delivery should move video to PC")
+  }
+  for second in 10...50 {
+    try check(!delivery.evaluate(at: Double(second), mode: Mode(phone: false, usb: true),
+                                 mac: plugged, phone: plugged, cpuBusy: true, receivedFPS: 30),
+              "small tracking packets do not prove video has recovered")
+  }
   var hot = RenderSelector()
   try check(hot.evaluate(at: 1, mode: Mode(), mac: plugged, phone: plugged, macHot: true),
             "hot Mac hands off immediately")

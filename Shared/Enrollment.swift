@@ -361,6 +361,10 @@ struct PairControls: View {
           Button("キャンセル") { flow.cancel() }.disabled(flow.approved)
         }.buttonStyle(.bordered)
       } else {
+        if saved.isEmpty {
+          Text("iPhoneとPCをUSBデータケーブルまたは同じネットワークで接続します。iPhoneの設定で配信先を選び、両方のPuriCameraで「ペアリング」を押してください。番号が一致した場合だけ、両方で承認します。")
+            .font(.callout)
+        }
         #if os(macOS)
           Picker("ペアリング方法", selection: $flow.pairingRoute) {
             ForEach(Route.allCases, id: \.self) { Text($0.rawValue).tag($0) }

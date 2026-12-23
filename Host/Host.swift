@@ -1,4 +1,5 @@
 import Combine
+import CoreMedia
 import CoreVideo
 import Network
 import SwiftUI
@@ -69,6 +70,12 @@ final class Path {
   var gpuTime = 0.0
   var hold = 0.0
   var waiting: Int64?, sequence: UInt64 = 0
+  // A rejected frame gets no receipt. Only a newer candidate frame may retry
+  // after the extension's 250 ms freshness window. Keep the active path gated.
+  func allowsFrame(from path: Path, at time: CMTime) -> Bool {
+    guard let waiting else { return true }
+    return self === path && !commitSent && time.seconds >= Double(waiting) / 1e6 + 0.300
+  }
   // Idle candidates skip the camera wait but may own phone subscriptions before the ACK.
   var canDiscardCandidate: Bool { waiting == nil && !commitSent }
   init(_ m: Mode) { mode = m }
@@ -112,7 +119,7 @@ final class Session {
     lastWall = wall
     if automaticRender, candidate == nil, let health = p.health,
       selector.shouldSwitch(at: wall, mode: r.mode, remote: health, heat: p.heat,
-                            gpu: r.gpuTime, load: macLoad) {
+                            gpu: r.gpuTime, load: macLoad, receivedFPS: Double(frameCount) / elapsed) {
       desiredPhone = !r.mode.phone
       reconcile()
     }
@@ -395,7 +402,7 @@ final class Session {
     }
   }
   private func draw(_ p: Packet, _ r: Path) {
-    guard p.seq > r.sequence, !paused || r === candidate, candidate?.waiting == nil else { return }
+    guard p.seq > r.sequence, !paused || r === candidate, candidate?.allowsFrame(from: r, at: hostClock()) != false else { return }
     if r.drawing {
       r.latest = p
       return
@@ -433,13 +440,17 @@ final class Session {
     }
   }
   func deliver(_ image: CVPixelBuffer, _ n: UInt64, _ r: Path) {
-    guard !paused || r === candidate, candidate?.waiting == nil else { return }
+    guard !paused || r === candidate, candidate?.allowsFrame(from: r, at: hostClock()) != false else { return }
     if r === candidate {
       if r.hold == 0 { r.hold = now() }
       guard n >= lastSequence else { return }
     } else if let c = candidate, c.hold > 0 {
       if now() - c.hold < 0.1 { return }
       c.hold = 0
+    }
+    if r === candidate, let pending = r.waiting, camera.ack >= pending {
+      sendCommit(r)
+      return
     }
     if let stamp = camera.send(image) {
       r.sequence = n
@@ -677,7 +688,7 @@ struct Workspace: View {
                 Text(state.message)
                 if state.code.isEmpty && !state.registering {
                   Button("ペアリング") { state.destination = .pair }
-                  Text("iPhoneとペアリングすると、描画する端末と接続方法を選べます。")
+                  Text("iPhoneの設定で配信先を「Mac」にし、両方の端末でペアリングを始めてください。")
                     .font(.caption).foregroundStyle(.secondary)
                 } else if !state.registering {
                   RoutePicker(
