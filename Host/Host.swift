@@ -168,7 +168,7 @@ final class Session {
           // Do not reset the CMIO sink while falling back to nearby.
           lastSequence = 0
 
-          update("ワイヤレスに切替中")
+          update("ワイヤレスに切り替え中")
         } else {
           stop(reason)
         }
@@ -193,7 +193,7 @@ final class Session {
       r.usbID = udid
       work.asyncAfter(deadline: .now() + (m.usb ? 3 : 5)) { [weak self, weak r] in
         guard let self, let r, self.candidate === r else { return }
-        self.fail(r, "切替タイムアウト")
+        self.fail(r, "接続の切り替えが時間内に完了しませんでした")
       }
       if m.usb {
         let p = Process()
@@ -208,7 +208,7 @@ final class Session {
         work.asyncAfter(deadline: .now() + 0.35) { [weak self, weak r] in
           guard let self, let r, self.candidate === r else { return }
           guard p.isRunning else {
-            self.fail(r, "USB転送を開始できません")
+            self.fail(r, "USBでの転送を開始できませんでした")
             return
           }
           self.connect(r, .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: local)!))
@@ -277,7 +277,7 @@ final class Session {
     } else {
       armStall()
     }
-    update(idle ? "外部アプリの使用待ち" : "配信中")
+    update(idle ? "通話・配信アプリでカメラに「PuriCamera」を選んでください" : "配信中")
   }
   func armStall() {
     if stall == nil {
@@ -318,7 +318,7 @@ final class Session {
     old?.close()
     if !paused { armStall() }
     reconcile()
-    update(paused ? "外部アプリの使用待ち" : "配信中")
+    update(paused ? "通話・配信アプリでカメラに「PuriCamera」を選んでください" : "配信中")
   }
   func receive(_ p: Packet, _ r: Path) {
     guard r === active || r === candidate else { return }
@@ -616,7 +616,7 @@ struct QuickMenu: View {
       Divider()
       HStack {
         Button(
-          state.extensionReady ? "拡張は有効" : "カメラ拡張を設定",
+          state.extensionReady ? "カメラ拡張は有効です" : "カメラ拡張を設定",
           systemImage: state.extensionReady ? "checkmark.circle" : "puzzlepiece.extension"
         ) { open(.settings) }.foregroundStyle(state.extensionReady ? Color.green : .accentColor)
         Spacer()
@@ -646,7 +646,7 @@ struct Workspace: View {
             Form {
               Section("カメラ拡張") {
                 Label(
-                  state.extensionReady ? "有効" : "有効化が必要です",
+                  state.extensionReady ? "有効" : "カメラ拡張を有効にしてください",
                   systemImage: state.extensionReady
                     ? "checkmark.circle.fill" : "puzzlepiece.extension")
                 if !state.extensionStatus.isEmpty { Text(state.extensionStatus) }

@@ -522,6 +522,42 @@ struct ModelFile: Identifiable {
     }
     return holding
   }
+  /// Hides every library copy of `file`, so that an older duplicate cannot reappear at the next
+  /// launch. Only the UUID folders that `commit` creates directly in the library qualify. Returns
+  /// the moves for the caller to discard or undo; when this throws, nothing has changed.
+  static func stageRemoval(of file: ModelFile) throws -> [(place: URL, holding: URL)] {
+    let fm = FileManager.default
+    let root = library.resolvingSymlinksInPath().path
+    func isCopy(_ dir: URL) -> Bool {
+      let r = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+      return UUID(uuidString: dir.lastPathComponent) != nil
+        && dir.deletingLastPathComponent().resolvingSymlinksInPath().path == root
+        && r?.isDirectory == true && r?.isSymbolicLink != true
+    }
+    guard !file.bundled, isCopy(file.meta.deletingLastPathComponent()),
+      let fresh = try? ModelFile(file.meta), fresh.id == file.id, fresh.manifest == file.manifest
+    else { throw Failure("モデルのファイルが変更されているか、削除できない場所にあります") }
+    let places = try fm.contentsOfDirectory(at: library, includingPropertiesForKeys: nil).filter {
+      isCopy($0)
+        && (try? ModelFile($0.appendingPathComponent("model.model3.json")))?.id == file.id
+    }
+    guard places.contains(where: { $0.lastPathComponent == file.meta.deletingLastPathComponent().lastPathComponent })
+    else { throw Failure("削除するモデルが見つかりません") }
+    var moved = [(place: URL, holding: URL)]()
+    do {
+      for dir in places {
+        let holding = library.appendingPathComponent("." + UUID().uuidString + ".previous")
+        // A fresh date keeps `removeAbandoned` away while the move can still be undone.
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: dir.path)
+        try fm.moveItem(at: dir, to: holding)
+        moved.append((dir, holding))
+      }
+    } catch {
+      for item in moved { try? fm.moveItem(at: item.holding, to: item.place) }
+      throw error
+    }
+    return moved
+  }
   /// Puts content held by `replaceDirectory` back and discards what had replaced it.
   static func restoreDirectory(_ holding: URL, at target: URL) {
     let fm = FileManager.default

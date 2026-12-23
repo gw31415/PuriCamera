@@ -36,8 +36,8 @@ struct RoutePicker: View {
   var body: some View {
     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
       GridRow {
-        Text("描画処理")
-        Picker("描画処理", selection: $phone) {
+        Text("描画する端末")
+        Picker("描画する端末", selection: $phone) {
           Text("Mac").tag(false)
           Text("iPhone").tag(true)
         }
@@ -694,6 +694,9 @@ struct ModelsView: View {
   @State private var manual: ModelFile?
   /// The iPhone copy shown when the confirmation opened, in `Packet.replacing` terms.
   @State private var seen: String?
+  #if os(iOS)
+    @State private var deleting: ModelFile?
+  #endif
   private func confirm(_ model: ModelFile) {
     seen = studio.peer.contains(model.id) ? studio.peerManifests[model.id] : ""
     manual = model
@@ -728,8 +731,10 @@ struct ModelsView: View {
           let match = studio.peer.contains(model.id)
           #if os(iOS)
             let canChoose = studio.canPreviewModel(model.id)
+            let missing = "Macにありません"
           #else
             let canChoose = match
+            let missing = "iPhoneにありません"
           #endif
           let selected = studio.selection.model == model.id
           let mismatch =
@@ -752,13 +757,13 @@ struct ModelsView: View {
                 Text(model.name)
                 Text(
                   !studio.connected
-                    ? "接続待ち"
+                    ? (model.bundled ? "内蔵モデル" : "この端末に保存済み")
                     : mismatch
-                      ? "付属ファイルが不一致"
+                      ? "付属ファイルが異なります"
                       : match
-                      ? (studio.peerManifests[model.id] == nil ? "モデルIDが一致" : "両端末で一致")
+                      ? (studio.peerManifests[model.id] == nil ? "モデルIDが一致" : "同期済み")
                       : studio.syncID == model.id
-                        ? "同期中" : transferable ? "iPhoneに転送…" : "相手側にありません"
+                        ? "同期中" : transferable ? "iPhoneに転送…" : missing
                 ).font(
                   .caption
                 ).foregroundStyle(.secondary)
@@ -767,6 +772,14 @@ struct ModelsView: View {
               if selected { Text("使用中").font(.caption).foregroundStyle(.secondary) }
             }.modifier(DetailRow())
           }.disabled(!transferable && (selected || !canChoose || studio.pending))
+          #if os(iOS)
+            .swipeActions(allowsFullSwipe: false) {
+              if !model.bundled {
+                Button("削除", systemImage: "trash") { deleting = model }.tint(.red)
+                  .disabled(studio.syncID != nil || studio.importing || studio.pending)
+              }
+            }
+          #endif
           if mismatch && syncable {
             Button("iPhoneの付属ファイルを置き換える…", systemImage: "arrow.triangle.2.circlepath") {
               confirm(model)
@@ -794,7 +807,11 @@ struct ModelsView: View {
         Button("モデルを追加", systemImage: "plus") { picking = true }.disabled(studio.importing)
         if studio.importing { ProgressView() }
       } footer: {
-        Text("Macに追加したモデルをiPhoneに同期します。付属ファイルが異なる場合は自動では置き換えません。使用するモデルは同期後に選んでください。")
+        #if os(iOS)
+          Text("追加したモデルは、一覧で左にスワイプすると削除できます。Macのモデルは残ります。")
+        #else
+          Text("MacのモデルをiPhoneに転送します。付属ファイルが異なる場合は、内容を確認してから置き換えてください。")
+        #endif
       }
     }.confirmationDialog(
       seen != "" ? "iPhoneの付属ファイルを置き換えますか？" : "iPhoneに転送しますか？",
@@ -823,6 +840,23 @@ struct ModelsView: View {
         studio.apply(p)
       }
     }
+    #if os(iOS)
+      .alert(
+        "モデルを削除しますか？",
+        isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+        presenting: deleting
+      ) { model in
+        Button(model.name + " を削除", role: .destructive) {
+          studio.deleteModel(model.id, manifest: model.manifest)
+        }
+        Button("キャンセル", role: .cancel) {}
+      } message: { model in
+        Text(
+          (studio.selection.model == model.id ? "内蔵モデルのArch-chanに切り替えます。" : "")
+            + "このiPhoneからのみ削除します。Macで自動同期がオンの場合は、再び転送されることがあります。"
+        )
+      }
+    #endif
   }
 }
 struct CommonPage: View {

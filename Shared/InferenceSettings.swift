@@ -23,12 +23,12 @@ struct InferenceSettings: View {
     var body: some View {
       section(
         .voiceShape, "声から口の形を推定", strength: "口形推定の強さ",
-        "学習済みの母音から、開き・丸み・幅・閉じを提案します。「音声」で学習が必要です。")
+        "声に合わせて唇の開閉や丸み、横幅を調整します。先に「音声」で母音を学習してください。")
       section(
         .style, "表情の演出を補う", strength: "表情演出の強さ",
         "顔の動きと声の抑揚がそろったときだけ、笑顔・驚き・困惑の演出を少し強めます。")
       section(
-        .events, "笑い声・ため息", strength: "笑い声・ため息の強さ", "声の出来事に合わせて演出します。")
+        .events, "笑い声・ため息", strength: "笑い声・ため息の強さ", "笑い声やため息に合わせて演出します。")
     }
 
     @ViewBuilder private func section(

@@ -103,14 +103,14 @@ struct AdaptationSettings: View {
         if s.canUndo { Button("直前の適用を元に戻す") { model.calibration { $0.undo() } } }
         if s.calibrated || s.canUndo {
           Button("校正を削除", role: .destructive) { confirmingDelete = true }
-            .confirmationDialog("校正と元に戻す用の控えを削除しますか？", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            .confirmationDialog("現在の校正と以前の校正を削除しますか？", isPresented: $confirmingDelete, titleVisibility: .visible) {
               Button("削除", role: .destructive) { model.calibration { $0.delete() } }
             }
         }
       } header: {
         Text("個人校正")
       } footer: {
-        Text("オン・オフと強さは「変更を適用」で保存します。校正の収録と適用は別に行います。まず中立を収録し、必要な動きを追加します。「収録」を押して約1秒後から表情を保ってください。適用するまで配信は変わりません。適用すると以前の校正を置き換えます。保存するのは統計値だけで、このiPhoneの外へは送りません。頭の向きと視線は変更しません。")
+        Text("オン・オフと強さは「変更を適用」で保存します。収録した校正は「適用」で確定します。まず普段の表情を「中立」として収録し、必要な動きを追加してください。「収録」を押したら、約1秒経ってから表情を保ってください。適用するまで配信は変わりません。適用すると以前の校正を置き換えます。保存するのは統計値だけで、このiPhoneの外へは送りません。頭の向きと視線は変更しません。")
       }
     }
   #endif

@@ -39,6 +39,22 @@ precondition(abs(f.angle - .pi / 2) < 0.0001)
 let old = f.angle
 f.update(x: 0, y: 0, rate: 4, time: 10)
 precondition(f.angle == old)
+// Head angles: positive x turns toward +x, positive y looks up, positive z rolls counterclockwise.
+let neutral = simd_quatf(angle: 0, axis: axis)
+func expect(_ pose: simd_quatf, center: simd_quatf, _ degrees: SIMD3<Float>) {
+  let v = RotationFilter.angles(pose, center: center)
+  precondition(simd_length(v - degrees) < 0.001, "angles \(v), expected \(degrees)")
+}
+let turn = Float.pi / 9
+let right = SIMD3<Float>(1, 0, 0)
+let up = SIMD3<Float>(0, 1, 0)
+for center in [neutral, head] {
+  expect(center, center: center, [0, 0, 0])
+  expect(simd_quatf(angle: turn, axis: up) * center, center: center, [20, 0, 0])
+  expect(simd_quatf(angle: -turn, axis: right) * center, center: center, [0, 20, 0])
+  expect(simd_quatf(angle: turn, axis: right) * center, center: center, [0, -20, 0])
+  expect(simd_quatf(angle: turn, axis: axis) * center, center: center, [0, 0, 20])
+}
 print(
-  "PASS: 3 revolutions, both camera signs, head pose, interpolation, flat gyro, invalid samples, recovery, gap"
+  "PASS: head angle signs, 3 revolutions, both camera signs, head pose, interpolation, flat gyro, invalid samples, recovery, gap"
 )

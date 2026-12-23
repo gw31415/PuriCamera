@@ -100,7 +100,7 @@ struct RigSettings: View {
       }
       .disabled(stale || !projected.candidates.contains { $0.decision == .confirmed })
       if profile.expression.preset == .legacy {
-        Text("「互換」プリセットでは追加した割り当ては動きません。").font(.caption)
+        Text("「互換」プリセットでは、追加した割り当ては反映されません。").font(.caption)
       }
     }
     if !projected.added.isEmpty {
@@ -140,7 +140,7 @@ struct RigSettings: View {
           "出力範囲", value: String(format: "%.2f 〜 %.2f（初期値 %.2f）", low, high, c.base))
       }
       if c.lowChanges == false && c.highChanges == false {
-        Text("描画の変化は未確認です。").font(.caption).foregroundStyle(.secondary)
+        Text("このパラメータによる見た目の変化は確認できませんでした。").font(.caption).foregroundStyle(.secondary)
       }
       if c.input == "face.cheek" {
         Text("赤面の演出用パラメータの可能性があります。").font(.caption).foregroundStyle(.secondary)
@@ -159,7 +159,7 @@ struct RigSettings: View {
       ) {
         ForEach(RigDecision.allCases, id: \.self) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
       }
-      .accessibilityHint("\(c.name)の候補を採用、却下、または今後も無効にします")
+      .accessibilityHint("\(c.name)の候補を採用するか、却下するか、今後も無効にするかを選びます")
     }
   }
 }

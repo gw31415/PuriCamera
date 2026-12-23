@@ -130,8 +130,8 @@ final class Studio: ObservableObject {
       !linked
       ? ""
       : legacyRules
-        ? "互換モード（旧バージョン）: 追加の表情設定は保持されます"
-        : negotiated?.audio == 0 ? "互換モード: 顔入力のみ" : ""
+        ? "旧バージョンと接続中です。追加の表情設定は保持されます。"
+        : negotiated?.audio == 0 ? "互換モードでは顔の動きだけを使います。" : ""
     preview.refresh(collection)
     DispatchQueue.main.async {
       self.peerManifests = manifests
@@ -352,6 +352,39 @@ final class Studio: ObservableObject {
       #endif
     }
   }
+  /// `manifest` is the copy the user saw when confirming.
+  func deleteModel(_ id: String, manifest: String) {
+    guard !pending else { return }
+    pending = true
+    work.async {
+      do { try self.removeModel(id, manifest: manifest) } catch {
+        self.report(error.localizedDescription)
+      }
+      self.publish()
+      self.announce()
+    }
+  }
+  /// Removes an imported model, on `work`. A selected model first gives way to the bundled one.
+  /// Model sync is left as it is, so a Mac that syncs automatically may send the model again.
+  func removeModel(_ id: String, manifest: String) throws {
+    guard transfer == nil else { throw Failure("モデルの転送中は削除できません") }
+    guard let file = files.first(where: { $0.id == id }), file.manifest == manifest else {
+      throw Failure("モデルが変更されました。内容を確認して、もう一度操作してください")
+    }
+    guard !file.bundled else { throw Failure("内蔵モデルは削除できません") }
+    let moved = try ModelFile.stageRemoval(of: file)
+    if current.model == id {
+      var next = current
+      next.revision = UUID()
+      next.model = files.first(where: \.bundled)?.id ?? ""
+      guard adopt(next) else {
+        for item in moved { try? FileManager.default.moveItem(at: item.holding, to: item.place) }
+        throw Failure("内蔵モデルに切り替えられないため、削除しませんでした")
+      }
+    }
+    files.removeAll { $0.id == id }
+    for item in moved { try? FileManager.default.removeItem(at: item.holding) }
+  }
   func install(_ url: URL) {
     importing = true
     DispatchQueue.global(qos: .userInitiated).async {
@@ -458,10 +491,19 @@ final class PreviewEngine: ObservableObject {
   /// Changes whenever the drawn model does, so a GPU draw still in flight is dropped.
   private var generation = UUID()
   func refresh(_ files: [ModelFile]) {
-    guard let owner, let file, let next = files.first(where: { $0.id == file.id }),
-      next.manifest != file.manifest
-    else { return }
-    configure(owner, next, profile, request: request)
+    guard let owner, let file else { return }
+    var draft = profile
+    let next: ModelFile
+    if let same = files.first(where: { $0.id == file.id }) {
+      guard same.manifest != file.manifest else { return }
+      next = same
+    } else {
+      // The previewed model was deleted.
+      guard let fallback = files.first(where: \.bundled) else { return }
+      next = fallback
+      draft.model = fallback.id
+    }
+    configure(owner, next, draft, request: request)
   }
   func configure(_ id: UUID, _ f: ModelFile, _ draft: Profile, request: UUID) {
     if owner != id || profile.model != draft.model || file?.manifest != f.manifest {

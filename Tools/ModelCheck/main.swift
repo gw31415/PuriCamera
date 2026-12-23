@@ -655,6 +655,65 @@ do {
   check(work.sync { phone.files.map(\.manifest) == [new.manifest] }, "stale receipt keeps the model")
   check(entries(phoneLibrary).count == 1, "stale receipt is deleted")
 }
+// Deleting imported models
+do {
+  ModelFile.environment.library = run.appendingPathComponent("delete")
+  let library = ModelFile.library
+  let source = try fixture("removable", variant: 7)
+  let imported = try ModelFile.commit(ModelFile.install(source))
+  let bundled = try ModelFile(ModelFile.standard)
+  let place = imported.meta.deletingLastPathComponent()
+  // An older duplicate of the same model, and a folder the app did not create.
+  let duplicate = library.appendingPathComponent(UUID().uuidString)
+  try fm.copyItem(at: place, to: duplicate)
+  let unrelated = library.appendingPathComponent("notes")
+  try fm.copyItem(at: place, to: unrelated)
+  var profile = Profile()
+  profile.model = imported.id
+  let studio = work.sync { Studio(files: [bundled, imported], current: profile) }
+  func refused(_ label: String, _ id: String, _ manifest: String) {
+    let before = listing(library)
+    do {
+      try work.sync { try studio.removeModel(id, manifest: manifest) }
+      check(false, label)
+    } catch {
+      check(listing(library) == before && work.sync { studio.files.count == 2 }, label)
+    }
+  }
+  refused("bundled model is not deleted", bundled.id, bundled.manifest)
+  refused("outdated confirmation deletes nothing", imported.id, "seen")
+  work.sync { studio.transfer = ModelTransfer(imported.id) }
+  refused("nothing is deleted during a transfer", imported.id, imported.manifest)
+  work.sync { studio.transfer = nil }
+  let mocFile = place.appendingPathComponent("m.moc3")
+  let moc = try Data(contentsOf: mocFile)
+  try Data("changed".utf8).write(to: mocFile)
+  refused("changed files are not deleted", imported.id, imported.manifest)
+  try moc.write(to: mocFile)
+
+  let revision = work.sync { () -> UUID in
+    studio.preview.configure(UUID(), imported, studio.current, request: UUID())
+    return studio.current.revision
+  }
+  try work.sync {
+    try studio.removeModel(imported.id, manifest: imported.manifest)
+    studio.publish()
+  }
+  check(
+    !fm.fileExists(atPath: place.path) && !fm.fileExists(atPath: duplicate.path),
+    "every library copy is deleted")
+  check(fm.fileExists(atPath: unrelated.path), "unrelated folder is kept")
+  check(
+    work.sync {
+      studio.files.map(\.id) == [bundled.id] && studio.current.model == bundled.id
+        && studio.current.revision != revision
+    }, "selected model gives way to the bundled one")
+  check(ProfileStore.load(.standard).model == bundled.id, "fallback selection is persisted")
+  check(
+    work.sync {
+      studio.preview.file?.id == bundled.id && studio.preview.profile.model == bundled.id
+    }, "preview moves to the bundled model")
+}
 print("\(passes) passed, \(failures) failed")
 try? fm.removeItem(at: run)
 exit(failures == 0 ? 0 : 1)

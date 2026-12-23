@@ -100,7 +100,7 @@ struct MicrophoneSettings: View {
         } header: {
           Text("音声の入力元")
         } footer: {
-          Text("正の値で口の動きが遅くなります。各端末のマイクは、その端末で許可したときだけ使います。")
+          Text("プラスにすると口の動きが遅れます。各端末のマイクは、その端末で許可したときだけ使います。")
         }
       } else {
         Section {
@@ -126,7 +126,7 @@ struct MicrophoneSettings: View {
       } header: {
         Text("現在の状態")
       } footer: {
-        Text("試用はこの画面を閉じると終了します。学習は、この端末のマイクが入力元として使用中のときに行えます。")
+        Text("画面を閉じるとマイクのテストは終了します。母音を学習するには、この端末のマイクを選んでください。")
       }
       AudioDeviceSettings()
       if linksToExpression {

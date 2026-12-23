@@ -27,7 +27,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     motionStart = now()
     mounted("取得中")
     guard motion.isDeviceMotionAvailable else {
-      mounted("センサー利用不可")
+      mounted("傾きセンサーを利用できません")
       return
     }
     motion.deviceMotionUpdateInterval = 0.01
@@ -172,7 +172,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.accept(c)
       }
       l.start(queue: work)
-      status("Macからの接続待ち")
+      status("Macからの接続を待っています")
     } catch {
       stop(error.localizedDescription)
       syncCamera()
@@ -221,7 +221,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     case .none: break
     }
     if changed && !wanted {
-      status(listener == nil ? "単体モード" : committed == nil ? "Macからの接続待ち" : "Macの外部アプリ待ち")
+      status(listener == nil ? "単体モード" : committed == nil ? "Macからの接続を待っています" : "Macに接続済み")
     } else {
       status(action == .start ? "顔追跡中" : lastStatus)
     }
@@ -300,7 +300,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.status("切替中")
       }
       self.syncCamera()
-      if self.requests.isEmpty, self.listener != nil { self.status("Macからの接続待ち") }
+      if self.requests.isEmpty, self.listener != nil { self.status("Macからの接続を待っています") }
     }
     link.packet = { [weak self, weak link] p in
       guard let self, let link else { return }
@@ -322,7 +322,7 @@ final class Tracker: NSObject, ARSessionDelegate {
       if p.kind == "pause" {
         self.paused.insert(id)
         self.syncCamera()
-        self.status("Macの外部アプリ待ち")
+        self.status("Macに接続済み")
       } else if p.kind == "resume" {
         self.paused.remove(id)
         self.syncCamera()
@@ -333,7 +333,7 @@ final class Tracker: NSObject, ARSessionDelegate {
             || String(data: p.image ?? Data(), encoding: .utf8)?.split(separator: ",").contains(
               Substring(hash)) == true
         else {
-          self.status("Macと共通のモデルを選択してください")
+          self.status("Macにもあるモデルを選んでください")
           link.send(Packet(kind: "mismatch"))
           return
         }
@@ -352,7 +352,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         if let route = self.requests[id]?.policy { self.preference(route) }
         self.status(
           self.paused.contains(id)
-            ? "Macの外部アプリ待ち" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "Macへ表情を送信中")
+            ? "Macに接続済み" : self.requests[id]?.mode.phone == true ? "iPhoneで描画中" : "表情データをMacに送信中")
         link.send(Packet(kind: "ack", id: p.id, capabilities: .local))
       }
     }
@@ -473,11 +473,8 @@ final class Tracker: NSObject, ARSessionDelegate {
       syncCamera()
       guard streaming else { return }
     }
-    let m = simd_float3x3(orientation * (tracking.center.orientation ?? orientation).inverse)
-    let v =
-      SIMD3<Float>(
-        atan2(m.columns.2.x, m.columns.2.z), asin(max(-1, min(1, -m.columns.2.y))),
-        atan2(m.columns.0.y, m.columns.1.y)) * (180 / Float.pi)
+    let v = RotationFilter.angles(
+      orientation, center: tracking.center.orientation ?? orientation)
     func b(_ key: ARFaceAnchor.BlendShapeLocation) -> Float { a.blendShapes[key]?.floatValue ?? 0 }
     face = [
       "ParamAngleX": v.x, "ParamAngleY": v.y, "ParamAngleZ": v.z, "ParamBodyAngleX": v.x,
@@ -757,7 +754,8 @@ struct Dashboard: View {
     let row = typeSize.isAccessibilitySize
       ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout())
     return VStack(spacing: 14) {
-      if state.mode != nil {
+      // Paired: hold the space before the Mac reports its mode, so nothing shifts later.
+      if state.mode != nil || !state.code.isEmpty {
         DisclosureGroup(isExpanded: $expanded) {
           VStack(spacing: 14) {
             RoutePicker(
@@ -766,14 +764,20 @@ struct Dashboard: View {
               phone: Binding(
                 get: { state.mode?.phone ?? false }, set: { state.choose(state.route, phone: $0) })
             ).disabled(state.mode == nil)
+            Text("配信するには、Macの通話・配信アプリでカメラに「PuriCamera」を選んでください。")
+              .font(.caption).foregroundStyle(.secondary)
           }.padding(.top, 12)
         } label: {
           row {
             Label("配信設定", systemImage: "slider.horizontal.3").font(.subheadline.bold())
             if !typeSize.isAccessibilitySize { Spacer() }
-            if let m = state.mode { Text(m.label).font(.caption).foregroundStyle(.secondary) }
+            ZStack(alignment: typeSize.isAccessibilitySize ? .center : .trailing) {
+              // The longest label fixes the size, including wrapping at large text.
+              Text(Mode(phone: true, usb: false).label).hidden().accessibilityHidden(true)
+              Text(state.mode?.label ?? "Macに未接続")
+            }.font(.caption).foregroundStyle(.secondary)
           }
-        }
+        }.disabled(state.mode == nil)
       }
       row {
         Button {
@@ -798,7 +802,7 @@ struct Dashboard: View {
           }.buttonStyle(.borderedProminent)
         }
       }.controlSize(.large)
-      Label("実写映像と音声は送信されません", systemImage: "lock").font(.caption2).foregroundStyle(.secondary)
+      Label("カメラの映像やマイクの音声は送りません", systemImage: "lock").font(.caption2).foregroundStyle(.secondary)
     }.padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 30)).padding(
       .horizontal, 8)
   }

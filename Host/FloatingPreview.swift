@@ -116,7 +116,7 @@ private struct FloatingImage: View {
       if studio.connected {
         Monitor(key: controller.parameter)
       } else {
-        Label("iPhone の接続待ち", systemImage: "iphone").foregroundStyle(.white)
+        Label("iPhoneの接続を待っています", systemImage: "iphone").foregroundStyle(.white)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       if controller.hovering {

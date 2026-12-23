@@ -125,7 +125,7 @@ extension Session {
     let wired = policy.useUSB(present: !available.isEmpty, cooling: false)
     if let c = candidate {
       if c.mode.usb && !connected.contains(c.usbID) {
-        fail(c, "USB接続待ち")
+        fail(c, "USBでiPhoneを接続してください")
         return
       }
       if wired && !c.mode.usb && c.canDiscardCandidate {
@@ -136,7 +136,7 @@ extension Session {
       }
     }
     if let a = active, a.mode.usb, !connected.contains(a.usbID) {
-      fail(a, "USB接続待ち")
+      fail(a, "USBでiPhoneを接続してください")
       return
     }
     let desired = Mode(phone: desiredPhone, usb: wired)
@@ -151,7 +151,7 @@ extension Session {
     if wired, let first = available.first {
       udid = first
     } else if policy == .wired || nearby.subtracting(attempted).isEmpty {
-      let status = policy == .wired ? "USB接続待ち" : "iPhoneの接続待ち"
+      let status = policy == .wired ? "USBでiPhoneを接続してください" : "iPhoneの接続を待っています"
       if active == nil || policy != .auto { stop(status) } else { update(status) }
       return
     }

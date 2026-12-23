@@ -447,15 +447,15 @@ final class Microphone {
   private func describe(wanted: Bool, waiting: Bool, wire: Bool = false) -> String {
     let p = status.preferences
     if p.mode == .off { return "マイクはオフです" }
-    if waiting { return "Macマイクの停止を確認しています" }
+    if waiting { return "Macのマイクが停止するのを待っています" }
     switch current {
-    case .iphone: return wire ? "iPhoneマイク使用中" : "iPhoneマイク使用中（\(status.localReason)）"
+    case .iphone: return wire ? "iPhoneのマイクを使用中" : "iPhoneのマイクを使用中（\(status.localReason)）"
     case .mac:
-      return receiving ? "Macマイク使用中" : "Macマイクの開始を待っています"
+      return receiving ? "Macのマイクを使用中" : "Macのマイクを準備しています"
     case nil: break
     }
     if p.candidates.contains(where: { since[$0] != nil }) {
-      return wanted ? "マイクを切り替えています" : "待機中（配信・調整・試用のときに使います）"
+      return wanted ? "マイクを切り替えています" : "待機中（プレビューや配信を始めるとマイクがオンになります）"
     }
     let why = p.candidates.map {
       $0 == .iphone
@@ -501,7 +501,7 @@ final class Microphone {
   private func expire() {
     guard grant != nil else { return }
     stopLoan()
-    status.message = "iPhoneからの利用期限が切れたため停止しました"
+    status.message = "iPhoneからの使用許可が切れたため、マイクを停止しました"
     status.source = nil
     sendStatus()
     publish()

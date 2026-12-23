@@ -107,7 +107,7 @@ struct AudioDeviceSettings: View {
   }
   private func comparison(_ candidate: AudioCandidateState) -> some View {
     Group {
-      Text("まだ適用していません。「アイウエオ」と発音して、適用前と適用後の認識を比べてください。")
+      Text("この学習結果はまだ適用されていません。「アイウエオ」と発音して、適用前と適用後の認識を比べてください。")
         .font(.callout)
       ForEach(Array(["ア", "イ", "ウ", "エ", "オ"].enumerated()), id: \.offset) { i, name in
         LabeledContent(name) {
@@ -139,7 +139,7 @@ struct AudioDeviceSettings: View {
           ProgressView(value: l.recording ? l.progress : 0).progressViewStyle(.linear)
           ProgressView(value: l.level).progressViewStyle(.linear).tint(.green)
             .accessibilityLabel("学習中の入力レベル")
-          Text("\(l.repetition)/3回目").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+          Text("3回中\(l.repetition)回目").font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
         Button("学習を中止", role: .destructive) { model.cancelLearning() }
       } else if let candidate = model.state.candidate {
@@ -172,7 +172,7 @@ struct AudioDeviceSettings: View {
         if model.state.requesting {
           HStack {
             ProgressView()
-            Text("OSに許可を確認中")
+            Text("マイクの許可を確認中")
           }
         }
         status
@@ -196,7 +196,7 @@ struct AudioDeviceSettings: View {
       } header: {
         Text("母音の学習")
       } footer: {
-        Text("無音と「アイウエオ」を各3回ずつ、はっきり発音します。音声は保存しません。「適用」を選んだ場合にだけ、特徴量の平均とばらつきをこの端末に保存します。この端末のマイクが音声の入力元として使用中のときに学習できます。")
+        Text("この端末のマイクを選び、静かな状態と「ア」「イ」「ウ」「エ」「オ」の発音をそれぞれ3回ずつ収録してください。「適用」を押すと、音声の特徴を示す統計値だけをこの端末に保存します。")
       }
     }
     .onAppear { model.appear() }

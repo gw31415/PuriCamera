@@ -128,7 +128,7 @@ private struct ChannelPicker: View {
         .textInputAutocapitalization(.never)
       #endif
     if !id.isEmpty && ExpressionChannel.dictionary[id] == nil {
-      Text("この版では受信しないIDです。設定は保持します。").font(.caption).foregroundStyle(.secondary)
+      Text("このバージョンでは未対応のIDです。設定は保持されます。").font(.caption).foregroundStyle(.secondary)
     }
   }
 }
@@ -388,7 +388,7 @@ struct ExpressionPage: View {
       Label("編集中に設定が更新されました。下書きは残っています。", systemImage: "arrow.triangle.2.circlepath")
       if let merge {
         changes("下書きの変更", merge.mine)
-        changes("最新側の変更", merge.theirs)
+        changes("編集中に変更された設定", merge.theirs)
         if !merge.conflicts.isEmpty { changes("両方で変更（下書きを優先）", merge.conflicts) }
       }
       Button("最新の設定に下書きの変更を重ねる") { store.rebase(studio.selection) }.disabled(merge == nil)
@@ -405,7 +405,7 @@ struct ExpressionPage: View {
     } footer: {
       Text(
         settings.wrappedValue.preset == .legacy
-          ? "互換では以前の動きを保ちます。割り当てや演出は他のプリセットで有効になります。"
+          ? "「互換」は以前の動きを保ちます。割り当てや演出を使うには、別のプリセットを選んでください。"
           : "プリセットはマイクの許可と固定値を変更しません。感度と反転は顔入力で調整します。")
     }
     Section("自然な動き・リップシンク") {
@@ -416,7 +416,7 @@ struct ExpressionPage: View {
       AdjustmentRow("体が頭に遅れる時間（秒）", settings.bodyLag, 0...0.5)
       AdjustmentRow("口の開きに使う音声の割合", settings.lipSync, 0...1)
       Toggle(
-        "口の形の負方向を唇の丸めに使う",
+        "口の形のマイナス側を唇の丸めに使う",
         isOn: Binding(
           get: { settings.wrappedValue.rounding[model] == true },
           set: { settings.wrappedValue.rounding[model] = $0 ? true : nil }))

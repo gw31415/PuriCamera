@@ -102,7 +102,7 @@ final class Enrollment: ObservableObject {
     busy = true
     beginRegistration?()
     digits = ""
-    note = "相手を検索中"
+    note = "ペアリングする端末を探しています"
     approved = false
     work.async { [self] in
       #if os(iOS)
@@ -173,7 +173,7 @@ final class Enrollment: ObservableObject {
     l.packet = { [weak self, weak l] p in
       guard let self, self.attempt === i, let l else { return }
       do {
-        guard let bytes = p.image, bytes.count == 32 else { throw Failure("無効な登録要求") }
+        guard let bytes = p.image, bytes.count == 32 else { throw Failure("ペアリングのリクエストが正しくありません") }
         switch p.kind {
         case "commitKey" where i.commitment == nil:
           i.commitment = bytes
@@ -183,7 +183,7 @@ final class Enrollment: ObservableObject {
           let value = i.check ?? ""
           DispatchQueue.main.async {
             self.digits = value
-            self.note = "両端の番号が同じ場合のみ承認してください"
+            self.note = "iPhoneとMacに同じ番号が表示されたら「番号が一致」を押してください。"
           }
         case "approve":
           try i.accept(bytes)
@@ -197,7 +197,7 @@ final class Enrollment: ObservableObject {
   func confirm() {
     guard !digits.isEmpty, !approved else { return }
     approved = true
-    note = "相手の承認待ち"
+    note = "もう一方の端末でも番号を確認してください"
     work.async { [self] in
       guard let i = self.attempt, let bytes = i.approve(), let l = self.link else { return }
       l.send(Packet(kind: "approve", image: bytes)) { [weak self] in

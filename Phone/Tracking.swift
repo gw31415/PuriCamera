@@ -72,10 +72,10 @@ enum TrackingIssue: Equatable {
     switch self {
     case .unsupported: "このiPhoneはTrueDepthによる顔追跡に対応していません。"
     case .denied: "設定アプリでPuriCameraのカメラを許可してください。"
-    case .interrupted: "iOSがカメラを停止しています。使えるようになると自動で再開します。戻らない場合は再試行してください。"
+    case .interrupted: "iOSがカメラを一時停止しています。自動で再開しない場合は「再試行」を押してください。"
     case .stalled: "カメラを使うほかのアプリを確認して、再試行してください。"
     case .failed(let message): message
-    case .noFace: "顔全体を前面カメラに向け、明るい場所で試してください。映れば自動で再開します。"
+    case .noFace: "顔全体が前面カメラに映るようにして、明るい場所で試してください。顔が映ると自動で再開します。"
     }
   }
   var canRetry: Bool { self != .unsupported && self != .denied }
