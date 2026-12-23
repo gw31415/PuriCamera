@@ -19,9 +19,20 @@ Mac で Xcode 27.2 と XcodeGen を用意する。PuriCamera は iOS 17.4 以上
 
 ## Mac 版の配布
 
-Developer ID Application 証明書と公証用のキーチェーンプロファイルを用意し、その名前を `PURICAMERA_NOTARY_PROFILE` に指定して `Scripts/notarize-mac` を実行する。Apple の承認後に公証チケットを添付し、Gatekeeper の検査に通ったアプリを ZIP にまとめる。
+`main` に取り込んだコミットに **`vX.Y.Z`** 形式のタグを付けて push すると、[macOS release](https://github.com/gw31415/PuriCamera/actions/workflows/macos.yml) が動く。タグを付ける前に `project.yml` の本体とカメラ拡張の `MARKETING_VERSION`、`Windows/vcpkg.json` の `version-string` を同じ版にし、両方の `CURRENT_PROJECT_VERSION` を上げる。
 
-配布先は該当タグの GitHub Release。ZIP と同名の `.sha256` ファイルも添付し、[Homebrew Cask](https://github.com/gw31415/homebrew-tap/blob/main/Casks/puricamera.rb) の版とチェックサムを更新する。署名用の秘密鍵や認証情報は Git に保存しない。
+```mermaid
+flowchart LR
+  T[タグ push] --> M[Mac arm64 ビルド] --> S[拡張 → 本体の順に署名] --> N[Apple 公証・チケット添付]
+  N -->|ZIP と SHA-256| R[GitHub Release]
+  T --> W[Windows x64 ビルド] -->|インストーラーと SHA-256| R
+  R -->|Mac 版| B[brew install と署名検証] --> C[Cask の版と SHA-256 を更新]
+```
+
+- **公開前の確認**　Actions の「Run workflow」で `main` を選ぶ。署名・公証後、ランナー内の ZIP から Cask をインストールする。Release と tap は変更しない。
+- **失敗時**　タグの実行を再実行すると、既に添付された Mac 版 ZIP を再利用する。[Cask](https://github.com/gw31415/homebrew-tap/blob/main/Casks/puricamera.rb) の巻き戻しと同じ版の差し替えは拒否する。
+- **署名設定**　Apple の鍵と公証用資格情報は homebrew-tap で管理する。権限を変更したら [署名設定](https://github.com/gw31415/homebrew-tap/tree/main/notarize/puricamera) も見直す。本体の Developer ID プロファイル更新時は `base64 < 新しい.provisionprofile | gh secret set MACOS_PROVISION_PROFILE_BASE64` で登録する。
+- **手元で公証する場合**　Developer ID Application 証明書を用意し、キーチェーンの公証用プロファイル名を `PURICAMERA_NOTARY_PROFILE` に指定して `Scripts/notarize-mac` を実行する。
 
 ## 実機テスト
 
