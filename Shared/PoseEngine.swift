@@ -73,6 +73,7 @@ final class PoseEngine {
   private var lastValues = [String: Float]()
   private var last: [Float]?
   private var order = FrameOrder()
+  private var legacyFace: (session: UUID, epoch: UInt64, time: Int64)?
   private var voice: (epoch: UInt64, source: String?)?
   /// Snapshot of the last evaluated frame, for the input status display.
   private(set) var status = ExpressionEngine.Output()
@@ -102,6 +103,7 @@ final class PoseEngine {
       last = result
       return result
     }
+    legacyFace = nil
     guard engine.evaluate(input, settings, profile.face, rounding: settings.rounding[profile.model] == true) else {
       return last ?? avatar.base
     }
@@ -132,6 +134,15 @@ final class PoseEngine {
     var raw = input.values.filter {
       $0.value.isFinite && (input.faceTime != nil || $0.key.hasPrefix("audio.") || $0.key.hasPrefix("inference."))
     }
+    // Bridge short TrueDepth dropouts in the renderer only, like the expression
+    // engine. Never turn the held pose into a camera observation or hold audio.
+    if let stamp = input.faceTime {
+      legacyFace = raw["arkit.jawOpen"] == nil ? nil : (input.sessionID, input.epoch, stamp)
+    }
+    let bridge = input.faceTime == nil && legacyFace.map {
+      $0.session == input.sessionID && $0.epoch == input.epoch
+        && input.captureTime >= $0.time && input.captureTime - $0.time <= 150_000
+    } == true
     // A changed microphone must not inherit the previous one's smoothed opening.
     if let voice, voice != (input.audioEpoch, input.audioSource) {
       previous["ParamMouthOpenY"] = nil
@@ -150,6 +161,10 @@ final class PoseEngine {
     }
     var values = [String: Float]()
     for c in Channel.all {
+      if bridge, let prior = previous[c.id], c.id != "ParamMouthOpenY" || raw["audio.open"] == nil {
+        values[c.id] = prior
+        continue
+      }
       let a = profile.face[c.id] ?? c.initial
       let target = a.correct(raw[c.id] ?? (c.eye ? 1 : 0), c)
       let old = previous[c.id] ?? target

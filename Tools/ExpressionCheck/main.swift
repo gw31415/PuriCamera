@@ -821,6 +821,17 @@ do {
   }
   check(LipSync.lipOpening(jaw: 0.03, close: 0) == 0, "resting noise")
   check(LipSync.lipOpening(jaw: 0.07, close: 0) > 0, "small deliberate opening")
+  let dropout = try PoseEngine(model)
+  let angleID = ids["ParamAngleY"]!
+  let tilted = face(["ParamAngleY": 15])
+  let prior = dropout.values(tick(0).0.with(tilted), plain)[angleID]
+  check(prior > 0 && dropout.values(tick(1).0.with([:]), plain)[angleID] == prior, "bridge one missing face frame")
+  check(dropout.values(tick(6).0.with([:]), plain)[angleID] < prior, "sustained loss releases the pose")
+  let restarted = try PoseEngine(model)
+  _ = restarted.values(tick(0).0.with(tilted), plain)
+  var nextEpoch = tick(1).0.with([:])
+  nextEpoch.epoch += 1
+  check(restarted.values(nextEpoch, plain)[angleID] < prior, "never hold across camera epochs")
   // A lost face does not take the voice with it.
   let unseen = try PoseEngine(model)
   var voiced = tick(0).0.with(audio)

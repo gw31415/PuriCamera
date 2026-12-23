@@ -122,6 +122,9 @@ struct TrackingState {
   private var delivering = false
   private var faceReceipt: Double?
   private var faceLost = false
+  // UI only. Missing observations must still immediately invalidate the input frame.
+  private var confirmedFace: Double?
+  private static let displayHold = 0.6
   /// Reported while the session keeps running, so it clears by itself on recovery.
   private var notice: TrackingIssue?
   private var sampled: (capture: Double, at: Double)?
@@ -175,6 +178,7 @@ struct TrackingState {
     watchdog = nil
     delivering = false
     faceReceipt = nil
+    confirmedFace = nil
     unmonitor()
   }
   mutating func interruptionEnded() {
@@ -196,6 +200,11 @@ struct TrackingState {
   /// `received` is local uptime, used to expire the face.
   mutating func face(received: Double) {
     guard running, delivering, received.isFinite else { return }
+    // An isolated hit after prolonged loss must not flash the preview back on.
+    if confirmedFace == nil || showsFace(at: received)
+      || faceReceipt.map({ (0...0.25).contains(received - $0) }) == true {
+      confirmedFace = received
+    }
     faceReceipt = received
     faceLost = false
     missingSince = nil
@@ -229,12 +238,16 @@ struct TrackingState {
     }
     return (0...Self.freshness).contains(time - faceReceipt)
   }
+  func showsFace(at time: Double) -> Bool {
+    guard running, delivering, issue == nil, let confirmedFace else { return false }
+    return (0...Self.displayHold).contains(time - confirmedFace)
+  }
   /// Overrides the connection status while the camera has something to say.
   func label(at time: Double) -> String? {
     if let issue { return issue.title }
     guard running else { return nil }
     if !delivering { return "カメラを起動中" }
-    return fresh(at: time) ? nil : "顔を探しています"
+    return showsFace(at: time) ? nil : "顔を探しています"
   }
   private mutating func arm() {
     serial += 1
@@ -248,6 +261,7 @@ struct TrackingState {
     watchdog = nil
     delivering = false
     faceReceipt = nil
+    confirmedFace = nil
     unmonitor()
     return was ? .stop : .none
   }

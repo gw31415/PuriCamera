@@ -168,6 +168,30 @@ s.face(received: 7.2)
 stream(&s, from: 9, to: 12)
 expect(s.issue == nil, "loss timer restarts after a face")
 
+// Intermittent loss must never pass stale measurements to tracking consumers.
+do {
+  var preview = started()
+  for i in 0..<120 {
+    let t = 1 + Double(i) / 30
+    _ = preview.frame(capture: t)
+    if i.isMultiple(of: 2) { preview.face(received: t) } else { preview.faceMissing() }
+    preview.tick(at: t)
+    expect(preview.showsFace(at: t) && preview.label(at: t) == nil, "no preview flicker")
+    expect(preview.fresh(at: t) == i.isMultiple(of: 2), "stale face stays absent")
+  }
+  expect(!preview.showsFace(at: 5.6) && preview.label(at: 5.6) == "顔を探しています", "persistent loss")
+  _ = preview.frame(capture: 6)
+  preview.face(received: 6)
+  expect(!preview.showsFace(at: 6) && preview.fresh(at: 6), "single hit cannot flash preview")
+  _ = preview.frame(capture: 6.04)
+  preview.face(received: 6.04)
+  expect(preview.showsFace(at: 6.04), "confirmed return")
+  preview.interrupt()
+  expect(!preview.showsFace(at: 6.05) && preview.label(at: 6.05) == "カメラ中断中", "interrupt immediately")
+  _ = preview.reset()
+  expect(!preview.showsFace(at: 6.06), "stop clears confirmation")
+}
+
 // Frames stop after arriving: stalled notice, cleared by a newer frame.
 s = started()
 _ = s.frame(capture: 1)

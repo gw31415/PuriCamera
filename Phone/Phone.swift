@@ -62,11 +62,11 @@ final class Tracker: NSObject, ARSessionDelegate {
   func status(_ text: String) {
     lastStatus = text
     let time = now()
-    let fresh = tracking.fresh(at: time)
-    shown = (tracking.label(at: time), fresh)
+    let visible = tracking.showsFace(at: time)
+    shown = (tracking.label(at: time), visible)
     publish(
-      shown.0 ?? text, listener != nil, committed.flatMap { requests[$0]?.mode }, fresh,
-      fresh && (committed.map { !paused.contains($0) } ?? false), tracking.issue)
+      shown.0 ?? text, listener != nil, committed.flatMap { requests[$0]?.mode }, visible,
+      visible && (committed.map { !paused.contains($0) } ?? false), tracking.issue)
   }
   var streaming = false
   var preference: (Route) -> Void = { _ in }
@@ -444,7 +444,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     if interrupted { Microphone.shared.refresh(retry: false) }
     let time = now()
     let capture = captureClock.align(frame.timestamp, now: time)
-    guard let a = frame.anchors.compactMap({ $0 as? ARFaceAnchor }).first, a.isTracked
+    guard let a = frame.anchors.lazy.compactMap({ $0 as? ARFaceAnchor }).first(where: { $0.isTracked })
     else {
       tracking.faceMissing()
       face = [:]
@@ -532,7 +532,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     let time = now()
     tracking.tick(at: time)
     let fresh = tracking.fresh(at: time)
-    if (tracking.label(at: time), fresh) != shown { status(lastStatus) }
+    if (tracking.label(at: time), tracking.showsFace(at: time)) != shown { status(lastStatus) }
     let input = inputFrame(fresh: fresh)
     guard let avatar, let pose, requests.keys.contains(where: { !paused.contains($0) }) else {
       return
