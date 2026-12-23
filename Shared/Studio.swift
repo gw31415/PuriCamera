@@ -6,6 +6,7 @@ struct Catalog: Codable {
   var profile: Profile
   var ids: [String]
   var manifests: [String: String]?
+  var sync: LibrarySync?
 }
 struct Change: Codable {
   let base: UUID
@@ -14,9 +15,10 @@ struct Change: Codable {
   var model: String?
 }
 extension Capabilities {
-  static let local = Capabilities(outputs: Inference.outputs, channels: ExpressionChannel.all.map(\.id))
+  static let local = Capabilities(
+    extras: 2, outputs: Inference.outputs, channels: ExpressionChannel.all.map(\.id))
 }
-/// iPhone-only settings. Never included in a Profile or transport packet.
+/// Applied separately from model parameters.
 struct DeviceExpressionOptions: Equatable {
   var inference = InferenceOptions()
   var enabled = false
@@ -24,13 +26,59 @@ struct DeviceExpressionOptions: Equatable {
 }
 
 final class Studio: ObservableObject {
-  static let shared = Studio()
+  static let shared: Studio = {
+    let studio = Studio()
+    studio.versions =
+      UserDefaults.standard.dictionary(forKey: "library.sync.v1") as? [String: UInt64] ?? [:]
+    studio.background = CameraBackground.current?.image
+    return studio
+  }()
   // All mutable transport state is confined to work.
   var files: [ModelFile]
   var current: Profile
   var transfer: ModelTransfer?
   var failedModels = Set<String>()
   var catalogReady = false
+  #if os(macOS)
+    var schedulesModels = true
+  #else
+    var schedulesModels = false
+  #endif
+  var versions = [String: UInt64]()
+  var remoteCatalog: Catalog?
+  var sentBackground: UInt64?
+  @Published var background: CGImage?
+  @Published var backgroundBusy = false
+
+  func setBackground(url: URL? = nil, data: Data? = nil) {
+    guard !backgroundBusy else { return }
+    backgroundBusy = true
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        let access = url?.startAccessingSecurityScopedResource() == true
+        defer { if access { url?.stopAccessingSecurityScopedResource() } }
+        let bytes = try url.map { try Data(contentsOf: $0, options: .mappedIfSafe) } ?? data
+        let image = try bytes.map(CameraBackground.prepare)
+        work.async {
+          do {
+            try self.storeBackground(image)
+            self.mark("background", deleted: image == nil)
+            self.announce()
+          } catch { self.report(error.localizedDescription) }
+          DispatchQueue.main.async { self.backgroundBusy = false }
+        }
+      } catch {
+        self.report(error.localizedDescription)
+        DispatchQueue.main.async { self.backgroundBusy = false }
+      }
+    }
+  }
+  func storeBackground(_ image: CameraBackground?) throws {
+    try CameraBackground.save(image)
+    CameraBackground.current = image
+    DispatchQueue.main.async { self.background = image?.image }
+  }
+
   @Published var syncID: String?
   @Published var syncProgress = 0.0
   var remoteIDs = [String]()
@@ -107,9 +155,7 @@ final class Studio: ObservableObject {
     #endif
   }
   func canPreviewModel(_ id: String) -> Bool {
-    #if os(iOS)
-      if !connected { return true }
-    #endif
+    if !connected { return true }
     return peer.contains(id)
   }
   var selected: ModelFile? { models.first { $0.id == selection.model } }
@@ -158,6 +204,8 @@ final class Studio: ObservableObject {
     resetTransfer()
     failedModels.removeAll()
     catalogReady = false
+    remoteCatalog = nil
+    sentBackground = nil
     send = output
     self.session = output == nil ? nil : session
     negotiate(output == nil ? nil : peer)
@@ -190,9 +238,12 @@ final class Studio: ObservableObject {
   func announce() {
     let manifests = Dictionary(
       files.map { ($0.id, $0.manifest) }, uniquingKeysWith: { a, _ in a })
-    let catalog = Catalog(
+    var catalog = Catalog(
       profile: projected(current), ids: files.map(\.id),
       manifests: negotiated?.supportsManifests == true ? manifests : nil)
+    if (negotiated?.extras ?? 0) >= 2 {
+      catalog.sync = syncSnapshot()
+    }
     if let bytes = try? JSONEncoder().encode(catalog) {
       send?(Packet(kind: "studio", image: bytes))
     }
@@ -210,6 +261,13 @@ final class Studio: ObservableObject {
       remoteIDs = other.ids
       remoteManifests = negotiated?.supportsManifests == true ? (other.manifests ?? [:]) : [:]
       catalogReady = true
+      if let sync = other.sync, (negotiated?.extras ?? 0) >= 2 {
+        remoteCatalog = other
+        reconcileLibrary(sync)
+        syncMissing()
+        publish()
+        return
+      }
       syncMissing()
       #if os(macOS)
         if files.contains(where: { $0.id == other.profile.model }) {
@@ -286,7 +344,8 @@ final class Studio: ObservableObject {
   func observe(_ packet: Packet) {
     if peerAudio { Microphone.shared.observe(packet) }
   }
-  @discardableResult func adopt(_ profile: Profile, device: DeviceExpressionOptions? = nil) -> Bool {
+  @discardableResult func adopt(_ profile: Profile, device: DeviceExpressionOptions? = nil) -> Bool
+  {
     let p = ProfileStore.upgraded(profile)
     guard let f = files.first(where: { $0.id == p.model }) else { return false }
     var replacement: PoseEngine?
@@ -298,17 +357,17 @@ final class Studio: ObservableObject {
         return false
       }
     }
-    #if os(iOS)
-      if let device {
-        guard Adaptation.shared.applyOptions(enabled: device.enabled, strength: device.strength)
-        else { return false }
-        Inference.shared.options = device.inference
+    if let device {
+      guard Adaptation.shared.applyOptions(enabled: device.enabled, strength: device.strength)
+      else { return false }
+      Inference.shared.options = device.inference
+      #if os(iOS)
         devicePreview = nil
         draftInference.reset()
         draftInference.options = InferenceOptions()
-        DispatchQueue.main.async { ExpressionDraft.shared.confirm(device) }
-      }
-    #endif
+      #endif
+      DispatchQueue.main.async { ExpressionDraft.shared.confirm(device) }
+    }
     if let replacement { changed?(replacement) }
     current = p
     ProfileStore.save(p, .standard)
@@ -327,6 +386,17 @@ final class Studio: ObservableObject {
       let recovery = self.send == nil && self.files.contains { $0.id == next.model }
       if next.model != self.current.model && !recovery && !self.remoteIDs.contains(next.model) {
         self.report("両端末で同じモデルを登録してから切り替えてください")
+        return
+      }
+      if self.send == nil || (self.negotiated?.extras ?? 0) >= 2 {
+        guard self.adopt(next, device: device) else {
+          self.report("設定を適用できませんでした")
+          return
+        }
+        self.mark("profile")
+        if device != nil { self.mark("personal") }
+        self.publish()
+        self.announce()
         return
       }
       #if os(macOS)
@@ -357,7 +427,12 @@ final class Studio: ObservableObject {
     guard !pending else { return }
     pending = true
     work.async {
-      do { try self.removeModel(id, manifest: manifest) } catch {
+      do {
+        let selected = self.current.model == id
+        try self.removeModel(id, manifest: manifest)
+        self.mark(id, deleted: true)
+        if selected { self.mark("profile") }
+      } catch {
         self.report(error.localizedDescription)
       }
       self.publish()
@@ -365,7 +440,6 @@ final class Studio: ObservableObject {
     }
   }
   /// Removes an imported model, on `work`. A selected model first gives way to the bundled one.
-  /// Model sync is left as it is, so a Mac that syncs automatically may send the model again.
   func removeModel(_ id: String, manifest: String) throws {
     guard transfer == nil else { throw Failure("モデルの転送中は削除できません") }
     guard let file = files.first(where: { $0.id == id }), file.manifest == manifest else {
@@ -392,7 +466,11 @@ final class Studio: ObservableObject {
         let f = try ModelFile.install(url)
         work.async {
           do {
-            if try self.registerModel(f) == .unchanged { self.report("このモデルは登録済みです") }
+            if try self.registerModel(f) == .unchanged {
+              self.report("このモデルは登録済みです")
+            } else {
+              self.mark(f.id)
+            }
           } catch {
             try? FileManager.default.removeItem(at: f.meta.deletingLastPathComponent())
             self.report(error.localizedDescription)
@@ -536,13 +614,15 @@ final class PreviewEngine: ObservableObject {
     let values = engine.values(input, profile)
     guard !busy else { return }
     busy = true
-    let ticket = request, drawn = generation
+    let ticket = request
+    let drawn = generation
+    let background = CameraBackground.current
     gpu.async {
       let result: (CGImage, [String: Float])? = autoreleasepool {
         if self.renderer?.avatar.fingerprint != file.id {
           self.renderer = try? Renderer(Avatar(file), preview: true)
         }
-        guard let buffer = self.renderer?.draw(values) else { return nil }
+        guard let buffer = self.renderer?.draw(values, background: background) else { return nil }
         let ci = CIImage(cvPixelBuffer: buffer)
         guard let cg = self.context.createCGImage(ci, from: ci.extent) else { return nil }
         return (cg, engine.avatar.ids.mapValues { values[$0] })
@@ -562,5 +642,129 @@ final class PreviewEngine: ObservableObject {
         }
       }
     }
+  }
+}
+
+// Each asset has its own revision. Only an explicit removal creates a tombstone.
+// Unversioned installations seed both catalogs before the first reconciliation.
+struct LibrarySync: Codable {
+  var versions: [String: UInt64]
+  var deleted: Set<String>
+  var background: Data?
+  var calibration: Data?
+  var inference: InferenceOptions
+  var voices: [String: Data]
+}
+
+extension Studio {
+  func persistVersions() {
+    if self === Studio.shared {
+      UserDefaults.standard.set(versions, forKey: "library.sync.v1")
+    }
+  }
+
+  func mark(_ key: String, deleted: Bool = false) {
+    // Reserve the low bit for the author to break ties between simultaneous edits.
+    let time = UInt64(Date().timeIntervalSince1970 * 1_000_000) * 2
+    versions[key] = max(time, ((versions[key] ?? 0) &+ 2) & ~1) | (schedulesModels ? 1 : 0)
+    versions["removed." + key] = deleted ? 1 : nil
+    persistVersions()
+  }
+
+  func syncSnapshot() -> LibrarySync {
+    let voices = AudioCapture.shared.store.snapshot()
+    for id in voices.keys where versions["mic." + id] == nil { versions["mic." + id] = 1 }
+    #if os(iOS)
+      let initialProfile: UInt64 = 2
+      let initialModel: UInt64 = 1
+    #else
+      let initialProfile: UInt64 = 1
+      let initialModel: UInt64 = 2
+    #endif
+    for key in ["profile", "personal"] where versions[key] == nil { versions[key] = initialProfile }
+    for file in files where !file.bundled && versions[file.id] == nil {
+      versions[file.id] = initialModel
+    }
+    let revision = versions["background"] ?? 0
+    let data = revision == sentBackground ? nil : CameraBackground.current?.data
+    sentBackground = revision
+    let removed = Set(
+      versions.keys.filter { $0.hasPrefix("removed.") }.map { String($0.dropFirst(8)) })
+    return LibrarySync(
+      versions: versions, deleted: removed, background: data,
+      calibration: Adaptation.shared.snapshot, inference: Inference.shared.options, voices: voices)
+  }
+
+  func reconcileLibrary(_ sync: LibrarySync) {
+    guard let remoteCatalog else { return }
+    func newer(_ key: String) -> Bool { (sync.versions[key] ?? 0) > (versions[key] ?? 0) }
+    func accept(_ key: String) {
+      versions[key] = sync.versions[key]
+      versions["removed." + key] = sync.deleted.contains(key) ? 1 : nil
+    }
+    var changed = false
+    if transfer == nil {
+      for id in sync.deleted
+      where newer(id) && !remoteIDs.contains(id)
+        && !id.hasPrefix("mic.") && id != "background" && id != "personal" && id != "profile"
+      {
+        do {
+          if let file = files.first(where: { $0.id == id }) {
+            try removeModel(id, manifest: file.manifest)
+            changed = true
+          }
+          accept(id)
+        } catch { report(error.localizedDescription) }
+      }
+    }
+    for file in files
+    where !file.bundled && newer(file.id)
+      && remoteManifests[file.id] == file.manifest
+    { accept(file.id) }
+    if newer("profile"), files.contains(where: { $0.id == remoteCatalog.profile.model }),
+      adopt(remoteCatalog.profile)
+    {
+      accept("profile")
+    }
+    if newer("background") {
+      do {
+        if sync.deleted.contains("background") {
+          try storeBackground(nil)
+          accept("background")
+        } else if let bytes = sync.background, let image = CameraBackground(bytes) {
+          try storeBackground(image)
+          accept("background")
+        }
+        sentBackground = versions["background"]
+      } catch { report(error.localizedDescription) }
+    }
+    if newer("personal"), let calibration = sync.calibration {
+      guard Adaptation.shared.receive(calibration) else {
+        report("個人校正を保存できませんでした")
+        persistVersions()
+        if changed { announce() }
+        return
+      }
+      Inference.shared.options = sync.inference
+      let state = Adaptation.shared.state
+      let options = DeviceExpressionOptions(
+        inference: sync.inference,
+        enabled: state.enabled, strength: state.strength)
+      DispatchQueue.main.async { ExpressionDraft.shared.receive(options) }
+      accept("personal")
+    }
+    let updates = sync.voices.filter { newer("mic." + $0.key) }
+    let removals = Set(
+      sync.deleted.filter { $0.hasPrefix("mic.") && newer($0) }.map { String($0.dropFirst(4)) })
+    if !updates.isEmpty || !removals.isEmpty {
+      if AudioCapture.shared.store.merge(updates, removing: removals) {
+        for id in Set(updates.keys).union(removals) { accept("mic." + id) }
+        AudioCapture.shared.reloadLearning()
+      } else {
+        report("マイクの学習結果を同期できませんでした")
+      }
+    }
+    persistVersions()
+    if changed { announce() }
   }
 }

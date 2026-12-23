@@ -1,0 +1,27 @@
+#!/bin/bash
+# Keep the app path continuously present, including during a live camera session.
+set -eu
+cd "$(dirname "$0")/.."
+app=/Applications/PuriCamera.app
+stage=$(mktemp -d /Applications/.PuriCamera.XXXXXXXX)
+ditto .signed/Build/Products/Debug/PuriCamera.app "$stage/PuriCamera.app"
+codesign --verify --deep --strict "$stage/PuriCamera.app"
+if [[ -d "$app" ]]; then
+  [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == dev.amas.PuriCamera.macOS ]]
+  swift - "$app" "$stage/PuriCamera.app" <<'SWIFT'
+import Darwin
+guard renamex_np(CommandLine.arguments[1], CommandLine.arguments[2], UInt32(RENAME_SWAP)) == 0
+else { perror("PuriCamera swap"); exit(1) }
+SWIFT
+else
+  mv "$stage/PuriCamera.app" "$app"
+fi
+pkill -TERM -x -f "$app/Contents/MacOS/PuriCamera( .*)?" || true
+for i in {1..50}; do
+  if ! pgrep -x -f "$app/Contents/MacOS/PuriCamera( .*)?" >/dev/null; then break; fi
+  sleep 0.1
+done
+open "$app"
+sleep 2
+pgrep -x -f "$app/Contents/MacOS/PuriCamera( .*)?"
+rm -rf "$stage"

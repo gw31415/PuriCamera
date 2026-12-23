@@ -368,7 +368,7 @@ final class Inference {
       else if input.values[AudioChannel.speech] == nil { reason = "音声データを待っています" }
       else if (input.values[AudioChannel.speech] ?? 0) >= 0.6 &&
         !AudioChannel.vowels.allSatisfy({ input.values[$0] != nil }) {
-        reason = "このマイクで母音を学習し、「適用」を押してください"
+        reason = "このマイクで母音を学習し、「学習結果を適用」を押してください"
       } else if let last = slot.lastApplied, now - last < 1_000_000 {
         // Only the label persists. Never replay an expired mouth shape.
         reason = "直前の声を口の動きに反映しました"

@@ -411,7 +411,7 @@ final class Adaptation {
     next.undo = .init(calibration: saved.current)
     next.current = candidate
     next.enabled = true
-    guard commit(next, "校正を適用しました") else { return false }
+    guard commit(next, "収録結果を適用しました") else { return false }
     draft = [:]
     live = [:]
     publish()
@@ -459,6 +459,14 @@ final class Adaptation {
     var next = saved
     next.strength = min(1, max(0, x))
     commit(next, "")
+  }
+
+  var snapshot: Data? { try? JSONEncoder().encode(saved) }
+  func receive(_ data: Data) -> Bool {
+    guard let next = try? JSONDecoder().decode(Saved.self, from: data), next.valid else { return false }
+    guard commit(next, "") else { return false }
+    cancel()
+    return true
   }
 
   @discardableResult private func commit(_ next: Saved, _ done: String) -> Bool {
@@ -572,7 +580,7 @@ final class Adaptation {
     }
     draft[c.step] = Example(values: median, count: c.samples.count)
     capture = nil
-    message = c.step == .downClosed ? "閉じた口に開きが検出されました。「校正を適用」で下向きの補正を保存できます。" : "収録しました"
+    message = c.step == .downClosed ? "閉じた口に開きが検出されました。「収録結果を適用」で下向きの補正を保存できます。" : "収録しました"
     publish()
   }
 

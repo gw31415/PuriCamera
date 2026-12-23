@@ -3,3 +3,10 @@
 .DS_Store
 *.log
 .signed/
+Windows/__pycache__/
+Tools/WindowsReference/.venv/
+Tools/WindowsReference/__pycache__/
+Windows/out/
+Windows/stage/
+Windows/Output/
+Windows/vcpkg_installed/

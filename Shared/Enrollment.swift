@@ -17,9 +17,9 @@ enum Route: String, CaseIterable, Codable {
   }
 }
 extension Pair {
-  static func remove() throws {
-    let s = SecItemDelete(query as CFDictionary)
-    guard s == errSecSuccess || s == errSecItemNotFound else { throw Failure("登録を解除できません") }
+  static func remove(_ desktop: Desktop = .mac) throws {
+    let s = SecItemDelete(query(desktop) as CFDictionary)
+    guard s == errSecSuccess || s == errSecItemNotFound else { throw Failure("ペアリングを解除できません") }
   }
   static func label(_ code: String) -> String {
     let digest = SHA256.hash(data: Data(("PuriCamera peer " + code).utf8))
@@ -37,7 +37,11 @@ final class Introduction {
   private(set) var check: String?
   private(set) var approved = false, peerApproved = false
   var delivered = false
-  init(phone: Bool) { self.phone = phone }
+  let desktop: Desktop
+  init(phone: Bool, desktop: Desktop = .mac) {
+    self.phone = phone
+    self.desktop = desktop
+  }
   var pub: Data { key.publicKey.rawRepresentation }
   var digest: Data { Data(SHA256.hash(data: pub)) }
   func reveal(_ other: Data) throws {
@@ -47,9 +51,10 @@ final class Introduction {
     let remote = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: other)
     let shared = try key.sharedSecretFromKeyAgreement(with: remote)
     let transcript = phone ? pub + other : other + pub
+    let domain = desktop == .windows ? "PuriCamera.v2.windows." : "PuriCamera.v2."
     func derive(_ purpose: String, _ count: Int) -> SymmetricKey {
       shared.hkdfDerivedSymmetricKey(
-        using: SHA256.self, salt: transcript, sharedInfo: Data(("PuriCamera.v2." + purpose).utf8),
+        using: SHA256.self, salt: transcript, sharedInfo: Data((domain + purpose).utf8),
         outputByteCount: count)
     }
     secret = derive("transport", 16)
@@ -79,6 +84,22 @@ final class Introduction {
   }
 }
 
+#if os(macOS)
+enum USBForward {
+  static func start(_ udid: String, to destination: NWEndpoint.Port) throws -> (Process, UInt16) {
+    let p = Process()
+    let local = UInt16.random(in: 50000...62000)
+    p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/iproxy")
+    p.arguments = ["-l", "-s", "127.0.0.1"] + (udid.isEmpty ? [] : ["-u", udid])
+      + ["\(local):\(destination.rawValue)"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+    return (p, local)
+  }
+}
+#endif
+
 final class Enrollment: ObservableObject {
   @Published var deadline = Date()
   @Published var busy = false
@@ -89,13 +110,22 @@ final class Enrollment: ObservableObject {
   var cancelled: (() -> Void)?
   var finished: ((String) -> Void)?
   private var browser: NWBrowser?, listener: NWListener?, link: Link?
+  static let pairingPort: NWEndpoint.Port = 49723
+  #if os(macOS)
+    @Published var pairingRoute = Route.auto
+    var usbPhones: () -> [String] = { [] }
+    var forwardUSB = USBForward.start
+    private var proxy: Process?
+    private var localPort: NWEndpoint.Port?
+  #endif
   private var attempt: Introduction?
   static let prefix = "PuriPair-"
   static func pairing(_ ep: NWEndpoint) -> Bool {
     if case .service(let name, _, _, _) = ep { return name.hasPrefix(prefix) }
     return false
   }
-  private let type = service
+  var desktop = Desktop.mac
+  private var type: String { desktop.discovery }
   func begin() {
     guard !busy else { return }
     deadline = Date().addingTimeInterval(90)
@@ -104,23 +134,27 @@ final class Enrollment: ObservableObject {
     digits = ""
     note = "ペアリングする端末を探しています"
     approved = false
+    #if os(macOS)
+      let route = pairingRoute
+    #endif
     work.async { [self] in
       #if os(iOS)
-        let intro = Introduction(phone: true)
+        let intro = Introduction(phone: true, desktop: desktop)
       #else
         let intro = Introduction(phone: false)
       #endif
       self.attempt = intro
       let params = NWParameters.tcp
-      params.includePeerToPeer = true
+      params.includePeerToPeer = self.desktop == .mac
       #if os(macOS)
         params.requiredInterfaceType = .wifi
       #else
         params.prohibitedInterfaceTypes = [.cellular]
+        params.allowLocalEndpointReuse = true
       #endif
       #if os(iOS)
         do {
-          let l = try NWListener(using: params)
+          let l = try NWListener(using: params, on: Self.pairingPort)
           self.listener = l
           l.service = NWListener.Service(
             name: Self.prefix + String(UUID().uuidString.prefix(8)), type: self.type)
@@ -142,6 +176,33 @@ final class Enrollment: ObservableObject {
           return
         }
       #else
+        if route != .wireless {
+          let phones = self.usbPhones()
+          if phones.count > 1 {
+            self.end(intro, "ペアリングするiPhoneだけをUSBで接続してください")
+            return
+          }
+          if let id = phones.first {
+            do {
+              let (process, local) = try self.forwardUSB(id, Self.pairingPort)
+              self.proxy = process
+              self.localPort = NWEndpoint.Port(rawValue: local)
+              DispatchQueue.main.async {
+                self.note = "USB接続中のiPhoneで「ペアリング」を押してください"
+              }
+              self.tryUSB(intro)
+              return
+            } catch {
+              if route == .wired {
+                self.end(intro, "USB転送を開始できません。iproxyのインストールを確認してください")
+                return
+              }
+            }
+          } else if route == .wired {
+            self.end(intro, "iPhoneをデータケーブルで接続し、Macを信頼してから再試行してください")
+            return
+          }
+        }
         let b = NWBrowser(for: .bonjour(type: self.type, domain: nil), using: params)
         self.browser = b
         b.browseResultsChangedHandler = { [weak self] items, _ in
@@ -165,17 +226,50 @@ final class Enrollment: ObservableObject {
       }
     }
   }
+  #if os(macOS)
+    // iproxy may accept locally and close before the phone starts listening.
+    // Retry only until the first peer commitment, never during confirmation.
+    private func tryUSB(_ i: Introduction) {
+      work.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        guard let self, self.attempt === i, self.link == nil, let port = self.localPort else { return }
+        guard self.proxy?.isRunning == true else {
+          self.end(i, "USB転送が停止しました。接続を確認して再試行してください")
+          return
+        }
+        let c = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        self.attach(c, i)
+        work.asyncAfter(deadline: .now() + 3) { [weak self] in
+          guard let self, self.link?.c === c, i.commitment == nil else { return }
+          self.link?.close()
+        }
+      }
+    }
+  #endif
+
   private func attach(_ connection: NWConnection, _ i: Introduction) {
     let l = Link(connection)
     link = l
-    l.opened = { [weak l] in l?.send(Packet(kind: "commitKey", image: i.digest)) }
-    l.closed = { [weak self] _ in self?.end(i, "接続が終了しました") }
+    l.opened = { [weak l] in l?.send(Packet(kind: "commitKey", image: i.digest, videoVersion: i.desktop == .windows ? 1 : nil)) }
+    l.closed = { [weak self, weak l] _ in
+      guard let self, self.attempt === i, self.link === l else { return }
+      #if os(macOS)
+        if self.proxy != nil, i.commitment == nil {
+          self.link = nil
+          self.tryUSB(i)
+          return
+        }
+      #endif
+      self.end(i, "接続が終了しました")
+    }
     l.packet = { [weak self, weak l] p in
       guard let self, self.attempt === i, let l else { return }
       do {
         guard let bytes = p.image, bytes.count == 32 else { throw Failure("ペアリングのリクエストが正しくありません") }
         switch p.kind {
         case "commitKey" where i.commitment == nil:
+          guard p.videoVersion == (i.desktop == .windows ? 1 : nil) else {
+            throw Failure("両端末で同じ種類の配信先を選んでください")
+          }
           i.commitment = bytes
           l.send(Packet(kind: "reveal", image: i.pub))
         case "reveal":
@@ -183,12 +277,12 @@ final class Enrollment: ObservableObject {
           let value = i.check ?? ""
           DispatchQueue.main.async {
             self.digits = value
-            self.note = "iPhoneとMacに同じ番号が表示されたら「番号が一致」を押してください。"
+            self.note = "iPhoneと\(i.desktop.rawValue)に同じ番号が表示されたら「番号が同じです」を押してください。"
           }
         case "approve":
           try i.accept(bytes)
           self.complete(i)
-        default: throw Failure("登録手順が一致しません")
+        default: throw Failure("ペアリングの手順が一致しません")
         }
       } catch { self.end(i, error.localizedDescription) }
     }
@@ -209,14 +303,19 @@ final class Enrollment: ObservableObject {
   private func complete(_ i: Introduction) {
     guard attempt === i, i.delivered, let value = i.result else { return }
     do {
-      try Pair.save(value)
-      end(i, "登録済み", value)
+      try Pair.save(value, for: i.desktop)
+      end(i, "ペアリング済み", value)
     } catch { end(i, error.localizedDescription) }
   }
-  func cancel() { work.async { if let i = self.attempt { self.end(i, "登録を取り消しました") } } }
+  func cancel() { work.async { if let i = self.attempt { self.end(i, "ペアリングをキャンセルしました") } } }
   private func end(_ i: Introduction, _ message: String, _ value: String? = nil) {
     guard attempt === i else { return }
     attempt = nil
+    #if os(macOS)
+      if let proxy, proxy.isRunning { proxy.terminate() }
+      proxy = nil
+      localPort = nil
+    #endif
     browser?.cancel()
     listener?.cancel()
     browser = nil
@@ -242,7 +341,7 @@ struct PairControls: View {
     VStack(alignment: .leading, spacing: 8) {
       if flow.busy {
         if !flow.digits.isEmpty {
-          Text("両方の番号を確認").font(.headline)
+          Text("iPhoneと\(flow.desktop.rawValue)の番号を確認").font(.headline)
           HStack(spacing: 5) {
             ForEach(Array(flow.digits.enumerated()), id: \.offset) { _, digit in
               Text(String(digit)).font(.title2.monospacedDigit().bold()).frame(
@@ -258,18 +357,26 @@ struct PairControls: View {
         }
         Text(flow.note).font(.caption)
         HStack {
-          if !flow.digits.isEmpty && !flow.approved { Button("番号が一致") { flow.confirm() } }
-          Button("キャンセル") { flow.cancel() }
+          if !flow.digits.isEmpty && !flow.approved { Button("番号が同じです") { flow.confirm() } }
+          Button("キャンセル") { flow.cancel() }.disabled(flow.approved)
         }.buttonStyle(.bordered)
       } else {
-        if !saved.isEmpty { Text("登録済み · " + Pair.label(saved)).font(.caption.monospaced()) }
+        #if os(macOS)
+          Picker("ペアリング方法", selection: $flow.pairingRoute) {
+            ForEach(Route.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }.pickerStyle(.segmented)
+          if flow.pairingRoute == .auto {
+            Text("ペアリング開始時にUSBで接続しているiPhoneを優先します。").font(.caption)
+          }
+        #endif
+        if !saved.isEmpty { Text("ペアリング済み・" + Pair.label(saved)).font(.caption.monospaced()) }
         if !flow.note.isEmpty { Text(flow.note).font(.caption) }
         HStack {
           Button(saved.isEmpty ? "ペアリング" : "再ペアリング") { flow.begin() }
-          if !saved.isEmpty { Button("登録解除", role: .destructive) { confirmRemoval = true } }
+          if !saved.isEmpty { Button("ペアリングを解除", role: .destructive) { confirmRemoval = true } }
         }.buttonStyle(.bordered)
       }
-    }.confirmationDialog("この端末の登録を解除しますか？", isPresented: $confirmRemoval) {
+    }.confirmationDialog("この端末だけペアリングを解除しますか？", isPresented: $confirmRemoval, titleVisibility: .visible) {
       Button("解除", role: .destructive) {
         flow.note = ""
         forget()

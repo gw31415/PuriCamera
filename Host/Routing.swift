@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.ps
 import Network
 
 enum Cable {
@@ -67,11 +68,35 @@ final class CableEvents {
   }
 }
 extension Session {
-  func configure(_ route: Route, phone: Bool) {
+  // A new advertisement can arrive before the previous TCP session reports EOF.
+  // Check that session once, without disconnecting it just because another phone appeared.
+  private func phoneAnnounced() {
+    failedUSB.removeAll()
+    candidate?.newPhoneAnnouncement = true
+    guard let path = active, path.connectionCheck == nil else { return }
+    let check = UUID()
+    path.newPhoneAnnouncement = true
+    path.connectionCheck = check
+    path.link?.send(Packet(kind: "ping", id: path.id))
+    work.asyncAfter(deadline: .now() + 5) { [weak self, weak path] in
+      guard let self, let path, self.active === path, path.connectionCheck == check else { return }
+      self.fail(path, "iPhoneからの応答がありません")
+    }
+  }
+
+  func configure(_ route: Route, phone: Bool?) {
     policy = route
-    desiredPhone = phone
+    automaticRender = phone == nil
+    selector = RenderSelector()
+    // Idle streams have no frame telemetry. Apply the wireless default when
+    // entering Auto instead of carrying over a manual iPhone selection.
+    let preferLocal = paused && active?.mode.usb == false && macBattery() == nil
+      && ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+      && !macLoad.memoryBusy
+    desiredPhone = phone ?? (preferLocal ? false : active?.mode.phone ?? false)
+    UserDefaults.standard.set(automaticRender, forKey: "automaticRender")
     UserDefaults.standard.set(route.rawValue, forKey: "route")
-    UserDefaults.standard.set(phone, forKey: "phoneRender")
+    if let phone { UserDefaults.standard.set(phone, forKey: "phoneRender") }
     failedUSB.removeAll()
     attempted.removeAll()
     if let c = candidate {
@@ -105,7 +130,7 @@ extension Session {
       guard let self, let browser, self.discovery === browser else { return }
       let endpoints = Set(results.map { $0.endpoint }.filter { !Enrollment.pairing($0) })
       guard endpoints != self.nearby else { return }
-      if !endpoints.subtracting(self.nearby).isEmpty { self.failedUSB.removeAll() }
+      if !endpoints.subtracting(self.nearby).isEmpty { self.phoneAnnounced() }
       self.nearby = endpoints
       self.attempted.formIntersection(endpoints)
       self.reconcile()
@@ -150,9 +175,10 @@ extension Session {
     }
     let desired = Mode(phone: desiredPhone, usb: wired)
     if active?.mode == desired {
-      if let a = active, a.sentPolicy != policy {
+      if let a = active, a.sentPolicy != policy || a.sentAutomatic != automaticRender {
+        a.sentAutomatic = automaticRender
         a.sentPolicy = policy
-        a.link?.send(Packet(kind: "policy", id: a.id, policy: policy))
+        a.link?.send(Packet(kind: "policy", id: a.id, automaticRender: automaticRender, policy: policy))
       }
       syncDemand()
       return
@@ -165,5 +191,135 @@ extension Session {
       return
     }
     prepare(desired)
+  }
+}
+
+private func macBattery() -> Int? {
+  guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+    let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef]
+  else { return nil }
+  for source in sources {
+    guard let data = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue()
+            as? [String: Any],
+      data[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+      data[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue,
+      let level = data[kIOPSCurrentCapacityKey] as? Int,
+      let full = data[kIOPSMaxCapacityKey] as? Int, full > 0
+    else { continue }
+    return 100 * level / full
+  }
+  return nil
+}
+
+// Sample system CPU ticks, not clock(), which measures just this process.
+final class MacLoad {
+  private let pressure = DispatchSource.makeMemoryPressureSource(
+    eventMask: [.normal, .warning, .critical], queue: work)
+  private(set) var memoryBusy = false
+  private var previous: [UInt32]?
+
+  init() {
+    pressure.setEventHandler { [weak self] in
+      guard let self else { return }
+      memoryBusy = !pressure.data.intersection([.warning, .critical]).isEmpty
+    }
+    pressure.activate()
+  }
+
+  deinit { pressure.cancel() }
+
+  func cpuBusy() -> Bool {
+    var info = host_cpu_load_info()
+    var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size)
+    let host = mach_host_self()
+    defer { mach_port_deallocate(mach_task_self_, host) }
+    let result = withUnsafeMutablePointer(to: &info) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+        host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
+      }
+    }
+    guard result == KERN_SUCCESS else { return false }
+    let ticks = info.cpu_ticks
+    let current = [ticks.0, ticks.1, ticks.2, ticks.3]
+    defer { previous = current }
+    guard let previous else { return false }
+    let delta = zip(current, previous).map { Double($0 &- $1) }
+    let total = delta.reduce(0, +)
+    // Reserve one logical processor's worth of headroom for the serial render queue.
+    return total > 0 && delta[Int(CPU_STATE_IDLE)] * Double(ProcessInfo.processInfo.activeProcessorCount) < total
+  }
+}
+
+struct RenderSelector {
+  private var retryAfter = 0.0
+  mutating func handoffFailed(at time: Double) { retryAfter = time + 30 }
+
+  private var since: Double?
+  private var last = 0.0
+  private var cooldown = 0.0
+  private var previous: Mode?
+  // Don't move back just because the idle renderer no longer reports expensive frames.
+  private var slowPhone: Bool?
+
+  mutating func shouldSwitch(at time: Double, mode: Mode, remote: RenderHealth, heat: Int,
+                             gpu: Double, load: MacLoad) -> Bool {
+    let process = ProcessInfo.processInfo
+    let local = RenderHealth(battery: macBattery(), lowPower: process.isLowPowerModeEnabled,
+                             renderMS: gpu)
+    return evaluate(at: time, mode: mode, mac: local, phone: remote,
+                    macHot: process.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue,
+                    phoneHot: heat >= ProcessInfo.ThermalState.serious.rawValue,
+                    cpuBusy: load.cpuBusy(), memoryBusy: load.memoryBusy)
+  }
+
+  mutating func evaluate(at time: Double, mode: Mode, mac: RenderHealth, phone: RenderHealth,
+                         macHot: Bool = false, phoneHot: Bool = false,
+                         cpuBusy: Bool = false, memoryBusy: Bool = false) -> Bool {
+    guard time >= retryAfter else { return false }
+    defer { last = time; previous = mode }
+    if previous != mode || time - last > 3 { since = nil }
+    if previous?.usb != mode.usb || time - last > 30 { slowPhone = nil }
+    if macHot || phoneHot {
+      since = nil
+      guard macHot != phoneHot, mode.phone == phoneHot else { return false }
+      cooldown = time + 30
+      return true
+    }
+
+    let overBudget = (mode.phone ? phone : mac).renderMS > 1000.0 / 30
+    let target: Bool
+    // macOS can keep Low Power Mode enabled on AC. In that case use actual
+    // thermal and workload signals to decide whether to offload.
+    let protectMac = mac.battery != nil && mac.conserving
+    if protectMac != phone.conserving {
+      target = protectMac
+    } else if (cpuBusy || memoryBusy) && !phone.conserving && !(mode.phone && overBudget) {
+      target = true
+    } else if overBudget {
+      target = !mode.phone
+    } else if let slowPhone {
+      target = !slowPhone
+    } else if !mode.usb {
+      // Only the phone renderer needs to stream H.264 over Wi-Fi.
+      target = false
+    } else if (mac.battery == nil) != (phone.battery == nil) {
+      target = phone.battery == nil
+    } else {
+      target = mode.phone
+    }
+
+    guard time >= cooldown, target != mode.phone else {
+      since = nil
+      return false
+    }
+    guard let start = since else {
+      since = time
+      return false
+    }
+    guard time - start >= 5 else { return false }
+    if overBudget { slowPhone = mode.phone }
+    since = nil
+    cooldown = time + 30
+    return true
   }
 }

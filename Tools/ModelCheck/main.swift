@@ -1,4 +1,6 @@
 import CryptoKit
+import AppKit
+import CoreVideo
 import Foundation
 @testable import PuriCamera
 import ZIPFoundation
@@ -427,8 +429,9 @@ do {
     check(probe.remoteManifests.isEmpty, "ignore unnegotiated manifests")
     probe.send = nil
     check(probe.projected(probe.current).v2 != nil, "standalone restores expression settings")
-    mac.negotiate(.local)
-    phone.negotiate(.local)
+    // The following manual-replacement fixtures exercise the extras v1 protocol.
+    mac.negotiate(Capabilities(extras: 1))
+    phone.negotiate(Capabilities(extras: 1))
   }
   try fm.removeItem(at: phoneLibrary)
   ModelFile.environment.library = phoneLibrary
@@ -713,6 +716,99 @@ do {
     work.sync {
       studio.preview.file?.id == bundled.id && studio.preview.profile.model == bundled.id
     }, "preview moves to the bundled model")
+}
+// Reverse transfer and explicit deletion. Source and destination use distinct libraries.
+do {
+  ModelFile.environment.library = run.appendingPathComponent("reverse-source")
+  let source = try adopted(first)
+  ModelFile.environment.library = run.appendingPathComponent("reverse-destination")
+  let phone = Studio(files: [source]), mac = Studio(files: [])
+  phone.schedulesModels = false
+  work.sync {
+    for peer in [phone, mac] {
+      peer.negotiate(.local)
+      peer.versions = ["personal": 3, "profile": 3]
+    }
+    phone.versions[source.id] = 42
+    phone.send = { packet in work.async { mac.receive(packet) } }
+    mac.send = { packet in work.async { phone.receive(packet) } }
+    mac.announce()
+    phone.announce()
+  }
+  check(
+    wait("reverse transfer", timeout: 20) {
+      mac.files.first?.manifest == source.manifest && mac.transfer == nil && phone.transfer == nil
+    }, "Mac pulls an iPhone-only model")
+  // A newer Mac attachment replaces the phone copy without changing the model ID.
+  let updated = try adopted(second)
+  ModelFile.environment.library = run.appendingPathComponent("reverse-source")
+  work.sync {
+    mac.files = [updated]
+    mac.mark(updated.id)
+    mac.announce()
+    mac.syncMissing()
+  }
+  check(
+    wait("forward replacement", timeout: 20) {
+      phone.files.first?.manifest == updated.manifest && mac.transfer == nil
+        && phone.transfer == nil
+    }, "Mac changes replace the iPhone attachments")
+  ModelFile.environment.library = run.appendingPathComponent("reverse-destination")
+  let stale = work.sync { mac.remoteCatalog! }
+  work.sync {
+    phone.files = []
+    phone.mark(source.id, deleted: true)
+    phone.announce()
+  }
+  check(
+    wait("remote removal", timeout: 5) {
+      mac.files.isEmpty && mac.versions[source.id] == phone.versions[source.id]
+    }, "remote removal deletes the registered copy")
+  work.sync {
+    mac.receive(Packet(kind: "studio", image: try! JSONEncoder().encode(stale)))
+    check(mac.transfer == nil, "old announcements cannot restore a removed model")
+    for peer in [mac, phone] {
+      peer.remoteCatalog = nil
+      peer.remoteIDs = []
+      peer.remoteManifests = [:]
+      peer.catalogReady = false
+      peer.announce()
+    }
+  }
+  work.sync {
+    check(
+      mac.catalogReady && phone.catalogReady && mac.transfer == nil && phone.transfer == nil,
+      "deletion survives reconnection")
+    mac.send = nil
+    phone.send = nil
+  }
+}
+
+do {
+  let ctx = CGContext(
+    data: nil, width: 80, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+  ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+  ctx.fill(CGRect(x: 0, y: 40, width: 80, height: 40))
+  let data = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(
+    using: .png, properties: [:])!
+  let background = try CameraBackground.prepare(data)
+  check(
+    background.image.width == 1280 && background.image.height == 720,
+    "background fits camera resolution")
+  let avatar = try Avatar(ModelFile(ModelFile.standard))
+  for preview in [true, false] {
+    let renderer = try Renderer(avatar, preview: preview)
+    func corner(_ image: CameraBackground?) -> UInt8 {
+      guard let frame = renderer.draw(avatar.base, background: image) else { return 0 }
+      CVPixelBufferLockBaseAddress(frame, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+      return CVPixelBufferGetBaseAddress(frame)!.load(fromByteOffset: 2, as: UInt8.self)
+    }
+    check(
+      corner(background) > 240 && (28...34).contains(corner(nil)),
+      "background upright and removable, preview=\(preview)")
+  }
 }
 print("\(passes) passed, \(failures) failed")
 try? fm.removeItem(at: run)

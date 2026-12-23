@@ -445,6 +445,13 @@ do {
   for i in 0..<12 { store.save(profile, for: "mic\(i)") }
   check(store.profile(for: "mic") != nil && (0..<12).allSatisfy { store.profile(for: "mic\($0)") != nil },
     "adding inputs keeps every other profile")
+  var mirrorData: Data?
+  let mirror = VoiceProfileStore(storage: .init(load: { mirrorData }, save: { mirrorData = $0; return true }))
+  check(mirror.merge(store.snapshot(), removing: []) && mirror.profile(for: "mic3") == profile,
+    "sync imports per-input statistics")
+  check(mirror.merge([:], removing: [store.identifier("mic3")!])
+    && mirror.profile(for: "mic3") == nil && mirror.profile(for: "mic4") == profile,
+    "sync removes only the deleted input")
   store.remove(for: "mic3")
   check(store.profile(for: "mic3") == nil && store.profile(for: "mic4") != nil, "remove is per mic")
   store.reset()

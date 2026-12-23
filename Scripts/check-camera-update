@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+grep -Fq 'deviceID: cameraID' Camera/main.swift
+grep -Fq '? "A036D080-6254-485D-AC2C-125BA39292E7" : "CC92208D-756C-4994-B49B-B7C15E3B0D48"' Camera/main.swift
+grep -Fq 'PRODUCT_BUNDLE_IDENTIFIER: dev.amas.PuriCamera.macOS.Camera' project.yml
+swiftc IPC/Video.swift Host/CameraUpdate.swift Tools/CameraUpdateCheck/main.swift -o "$dir/check"
+"$dir/check"

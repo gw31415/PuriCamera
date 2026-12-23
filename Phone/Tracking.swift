@@ -77,6 +77,19 @@ struct FaceCenter {
   }
 }
 
+/// Only a new Mac consumer interrupts playback. The user can resume while it stays active.
+struct MacCameraUse {
+  private var preview = false
+  private var camera = false
+
+  mutating func started(preview: Bool, camera: Bool) -> Bool {
+    let began = (preview && !self.preview) || (camera && !self.camera)
+    self.preview = preview
+    self.camera = camera
+    return began
+  }
+}
+
 /// Who needs the camera. Pairing is one consumer; the local preview needs none of it.
 struct TrackingDemand {
   var foreground = false

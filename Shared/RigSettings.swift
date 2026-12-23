@@ -57,6 +57,7 @@ struct RigSettings: View {
   let file: ModelFile
   @Binding var profile: Profile
   @AppStorage("rig.enabled") private var enabled = false
+  @State private var confirmingDelete = false
   @StateObject private var review = RigReview()
 
   @ObservedObject private var studio = Studio.shared
@@ -70,7 +71,7 @@ struct RigSettings: View {
     } header: {
       Text("モデルの割り当て候補")
     } footer: {
-      Text("候補の表示と判定はこの端末に自動保存されます。確認して追加し、「変更を適用」を押すまで配信は変わりません。")
+      Text("候補の表示、判定、反転、感度、動きの強さはこの端末に自動保存されます。確認して追加し、「変更を適用」を押すまで配信は変わりません。")
     }
     .onAppear { review.open(file) }
     .onChange(of: studio.selection) { _, _ in
@@ -80,6 +81,9 @@ struct RigSettings: View {
     .onChange(of: enabled) { _, on in if !on { review.cancel() } }
     if enabled {
       ForEach(projected.candidates) { candidate($0) }
+      if !projected.candidates.isEmpty {
+        Section { addCandidates }
+      }
     }
   }
 
@@ -98,17 +102,9 @@ struct RigSettings: View {
       if !stale && !projected.candidates.contains(where: { $0.decision == .confirmed }) {
         Text("追加する候補の「判定」で「採用」を選んでください。").font(.caption)
       }
-      Button("採用した候補を下書きに追加") {
-        if review.record.apply(to: &profile, model: file.id) {
-          review.record.save(file, .standard)
-          review.message = ""
-        } else {
-          review.message = "追加できる候補がありません。もう一度解析してください。"
-        }
-      }
-      .disabled(stale || !projected.candidates.contains { $0.decision == .confirmed })
+      addCandidates
       if profile.expression.preset == .legacy {
-        Text("「互換」プリセットでは、追加した割り当ては反映されません。").font(.caption)
+        Text("旧バージョンの動きを保つ「互換」プリセットでは、追加した割り当ては反映されません。").font(.caption)
       }
     }
     if !projected.added.isEmpty {
@@ -117,8 +113,23 @@ struct RigSettings: View {
       }.disabled(profile.model != file.id)
     }
     if review.record != RigRecord() {
-      Button("このモデルの解析データを削除", role: .destructive) { delete() }
+      Button("このモデルの解析データを削除", role: .destructive) { confirmingDelete = true }
+        .confirmationDialog("この端末から、このモデルの割り当て候補と判定を削除しますか？", isPresented: $confirmingDelete, titleVisibility: .visible) {
+          Button("解析データを削除", role: .destructive) { delete() }
+        }
     }
+  }
+
+  private var addCandidates: some View {
+    Button("採用した候補を下書きに追加") {
+      if review.record.apply(to: &profile, model: file.id) {
+        review.record.save(file, .standard)
+        review.message = ""
+      } else {
+        review.message = "追加できる候補がありません。もう一度解析してください。"
+      }
+    }
+    .disabled(stale || !projected.candidates.contains { $0.decision == .confirmed })
   }
 
   private func delete() {
@@ -154,9 +165,9 @@ struct RigSettings: View {
       if c.input == "face.cheek" {
         Text("赤面の演出用パラメータの可能性があります。").font(.caption).foregroundStyle(.secondary)
       }
-      Toggle("方向を反転", isOn: edit(c, \.inverted))
-      AdjustmentRow("ゲイン", edit(c, \.gain), 0.5...2)
-      AdjustmentRow("動きの範囲", edit(c, \.strength), 0...1)
+      Toggle("反転", isOn: edit(c, \.inverted))
+      AdjustmentRow("感度", edit(c, \.gain), 0.5...2)
+      AdjustmentRow("動きの強さ", edit(c, \.strength), 0...1)
       Picker(
         "判定",
         selection: Binding(

@@ -1,0 +1,5 @@
+{
+  "name": "puricamera",
+  "version-string": "0.4.0",
+  "dependencies": ["openssl", "nlohmann-json", "pugixml"]
+}

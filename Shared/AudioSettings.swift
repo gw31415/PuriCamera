@@ -64,6 +64,7 @@ final class AudioDeviceModel: ObservableObject {
 /// Sections for a Form: local microphone consent, input device and per-mic vowel learning.
 /// Testing and learning request temporary local access independently of streaming.
 struct AudioDeviceSettings: View {
+  @State private var confirmingDeletion = false
   @ObservedObject private var model = AudioDeviceModel.shared
   private static let kana = ["無音": "静かにする", "A": "ア", "I": "イ", "U": "ウ", "E": "エ", "O": "オ"]
 
@@ -80,7 +81,11 @@ struct AudioDeviceSettings: View {
     Group {
       if model.state.permission == .denied {
         Label("マイクの許可がありません", systemImage: "mic.slash")
-        Button("設定アプリを開く") { model.openSettings() }
+        #if os(macOS)
+          Button("システム設定を開く") { model.openSettings() }
+        #else
+          Button("設定アプリを開く") { model.openSettings() }
+        #endif
       } else if model.state.testing && model.state.active {
         Text("この端末のマイクを使用中")
       } else if model.state.consent {
@@ -108,7 +113,7 @@ struct AudioDeviceSettings: View {
   }
   private func comparison(_ candidate: AudioCandidateState) -> some View {
     Group {
-      Text("この学習結果はまだ適用されていません。「アイウエオ」と発音して、適用前と適用後の認識を比べてください。")
+      Text("画面を離れると未適用の学習結果は消えます。「アイウエオ」と発音して、適用前と適用後の認識を比べてください。")
         .font(.callout)
       ForEach(Array(["ア", "イ", "ウ", "エ", "オ"].enumerated()), id: \.offset) { i, name in
         LabeledContent(name) {
@@ -118,8 +123,8 @@ struct AudioDeviceSettings: View {
         .accessibilityLabel(
           "\(name)、適用前\(percent(candidate.before, i))、適用後\(percent(candidate.after, i))")
       }
-      Button("適用") { model.applyLearning(candidate.id) }
-      Button("キャンセル", role: .cancel) { model.cancelLearning() }
+      Button("学習結果を適用") { model.applyLearning(candidate.id) }
+      Button("未適用の学習結果を破棄", role: .destructive) { model.cancelLearning() }
     }
   }
   private func percent(_ values: [Float]?, _ i: Int) -> String {
@@ -156,15 +161,18 @@ struct AudioDeviceSettings: View {
         HStack {
           Text("このマイクの学習")
           Spacer()
-          Text(model.state.learned == nil ? "未学習" : "完了").foregroundStyle(.secondary)
+          Text(model.state.learned == nil ? (model.state.restorable ? "前の学習結果のみ" : "未学習") : "学習済み").foregroundStyle(.secondary)
         }
         Button(model.state.learned == nil ? "学習を開始" : "もう一度学習") { model.learn() }
           .disabled(model.state.requesting || model.state.permission == .denied)
         if model.state.restorable {
-          Button("前の学習状態に戻す") { model.restoreLearning() }
+          Button("前の学習結果に戻す") { model.restoreLearning() }
         }
         if model.state.learned != nil || model.state.restorable {
-          Button("学習内容を削除", role: .destructive) { model.resetLearning() }
+          Button("学習結果を削除", role: .destructive) { confirmingDeletion = true }
+            .confirmationDialog("このマイクの現在と以前の学習結果をすべて削除しますか？", isPresented: $confirmingDeletion, titleVisibility: .visible) {
+              Button("削除", role: .destructive) { model.resetLearning() }
+            }
         }
         if !model.state.issue.isEmpty {
           Label(model.state.issue, systemImage: "exclamationmark.triangle").font(.callout)
@@ -176,6 +184,9 @@ struct AudioDeviceSettings: View {
   var body: some View {
     Group {
       Section {
+        #if os(macOS)
+          device
+        #endif
         Toggle("プレビュー・配信でこのマイクを使う", isOn: consent)
           .disabled(model.state.requesting)
         if model.state.requesting {
@@ -197,22 +208,16 @@ struct AudioDeviceSettings: View {
         Text("マイク")
       } footer: {
         Text("テストと母音の学習では、この端末のマイクが一時的にオンになります。画面を閉じるとテストは終了します。音声そのものは保存も送信もしません。")
+        #if os(macOS)
+          Text("デバイスを外すと、再接続するまでシステムの既定に切り替わります。")
+        #endif
       }
-      #if os(macOS)
-        Section {
-          device
-        } header: {
-          Text("入力デバイス")
-        } footer: {
-          Text("取り外したデバイスは、つなぎ直すまでシステムの既定に切り替わります。")
-        }
-      #endif
       Section {
         learning
       } header: {
         Text("母音の学習")
       } footer: {
-        Text("最初は静かにしてください。次に、表示された母音を1回ずつ区切って3回発音します。声が安定した部分を自動で切り取ります。「適用」を押すと、音声の特徴を示す統計値だけをこの端末に保存します。")
+        Text("最初は静かにしてください。次に、表示された母音を、間を空けて3回ずつ発音してください。声が安定した部分を自動で切り出して使います。「学習結果を適用」を押すと、音声の特徴を示す統計値だけをマイク別に保存し、ペアリングした端末と同期します。")
       }
     }
   }

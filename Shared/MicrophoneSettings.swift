@@ -73,7 +73,7 @@ struct MicrophoneSettings: View {
     Form {
       if phone {
         Section {
-          Picker("入力方式", selection: binding(\.mode)) {
+          Picker("入力元", selection: binding(\.mode)) {
             Text("オフ").tag(MicrophoneMode.off)
             Text("自動").tag(MicrophoneMode.auto)
             Text("iPhone").tag(MicrophoneMode.iphone)
@@ -96,11 +96,11 @@ struct MicrophoneSettings: View {
         } header: {
           Text("音声の入力元")
         } footer: {
-          Text("プラスにすると口の動きが遅れます。各端末のマイクは、その端末で許可したときだけ使います。")
+          Text("「同期の補正」をプラスにすると口の動きが遅れます。使う端末で「プレビュー・配信でこのマイクを使う」をオンにし、マイクへのアクセスを許可してください。")
         }
       } else {
         Section {
-          Text("入力元はiPhoneのPuriCameraで選びます。Macのマイクを使うには、下の「プレビュー・配信でこのマイクを使う」をオンにし、iPhoneで入力方式を「Mac」または「自動」にしてください。")
+          Text("Macのマイクを使うには、下の「プレビュー・配信でこのマイクを使う」をオンにして、マイクへのアクセスを許可してください。次に、iPhoneのPuriCameraで「入力元」を「Mac」にします。「自動」を使う場合は「優先する端末」を「Mac」にしてください。")
             .font(.callout)
         } header: {
           Text("音声の入力元")
@@ -113,7 +113,7 @@ struct MicrophoneSettings: View {
         if phone {
           device("Mac", model.status.remoteAvailable, model.status.remoteReason)
         } else {
-          device("iPhoneとの接続", model.status.connected, model.status.connected ? "接続中" : "未接続")
+          StatusRow("iPhoneとの接続", model.status.connected ? "接続中" : "未接続")
         }
         if !model.status.localAvailable {
           Button("マイクを再確認") { model.retry() }
@@ -124,9 +124,9 @@ struct MicrophoneSettings: View {
       AudioDeviceSettings()
       if linksToExpression {
         Section {
-          NavigationLink("声の推論と表情の設定") { ExpressionPage() }
+          NavigationLink("表情") { ExpressionPage() }
         } footer: {
-          Text("口の開きに使う音声の割合や、声を使う推論は「表情」で調整します。")
+          Text("「表情」では「口の開きに使う音声の割合（%）」や声から口の形を推定する機能を調整できます。")
         }
       }
     }

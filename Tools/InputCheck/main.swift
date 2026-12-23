@@ -107,6 +107,12 @@ latest.v2!.rules["m"]![0].weight = 0.9
 let clash = ProfileMerge(base: base, draft: draft, latest: latest)!
 precondition(clash.conflicts == ["v2/rules/m/\(first.id)/weight"])
 precondition(clash.profile.v2!.rules["m"]![0].weight == 0.3)
+let ruleLabel = ProfileMerge.label(clash.conflicts[0], profiles: [draft])
+precondition(ruleLabel.contains("ParamA") && ruleLabel.hasSuffix(" › 重み"))
+precondition(!ruleLabel.contains(first.id))
+precondition(ProfileMerge.label("v2/actions/manual.always") == "表情 › 手動で表示")
+precondition(ProfileMerge.label("face/ParamEyeLOpen/gain").hasSuffix(" › 開きの感度"))
+precondition(ProfileMerge.label("params/m/ParamHair/response") == "Live2Dパラメータ › ParamHair › 滑らかさ")
 
 // Compact input.
 let table = (0..<10).map { "c\($0)" }

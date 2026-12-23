@@ -1,8 +1,6 @@
 import XCTest
 
 #if targetEnvironment(simulator)
-  /// Simulator deliberately has no TrueDepth camera. The offline path must still respond
-  /// to play, report the reason, and let the user stop and start again.
   final class PreviewTests: XCTestCase {
     private let app = XCUIApplication()
     private var needsRigCleanup = false
@@ -26,20 +24,48 @@ import XCTest
       XCTAssertTrue(settings.waitForExistence(timeout: 10))
       settings.tap()
       let entry = app.buttons[page].firstMatch
-      XCTAssertTrue(entry.waitForExistence(timeout: 5))
+      for _ in 0..<8 {
+        if entry.exists && entry.isHittable { break }
+        app.collectionViews.firstMatch.swipeUp(velocity: .slow)
+      }
+      XCTAssertTrue(entry.isHittable)
       entry.tap()
       XCTAssertTrue(app.navigationBars[page].waitForExistence(timeout: 5))
     }
 
+    func testSettingsPageOrder() {
+      let settings = app.buttons["設定"].firstMatch
+      XCTAssertTrue(settings.waitForExistence(timeout: 10))
+      settings.tap()
+      let pages = ["顔の動き", "表情", "音声", "Live2Dパラメータ", "モデル管理"]
+      let links = app.collectionViews.buttons.matching(NSPredicate(format: "label IN %@", pages))
+      XCTAssertTrue(links.firstMatch.waitForExistence(timeout: 5))
+      XCTAssertEqual(links.allElementsBoundByIndex.map(\.label), pages)
+      capture("settings")
+    }
+
+    func testLive2DSearchBelowNavigationBar() {
+      open("Live2Dパラメータ")
+      let bar = app.navigationBars["Live2Dパラメータ"]
+      let field = app.textFields["名前・IDで検索"]
+      XCTAssertTrue(field.waitForExistence(timeout: 5))
+      XCTAssertGreaterThanOrEqual(field.frame.minY, bar.frame.maxY)
+      XCTAssertFalse(bar.searchFields.firstMatch.exists)
+      field.tap()
+      field.typeText("Param")
+      app.buttons["検索をクリア"].tap()
+      XCTAssertFalse(app.buttons["検索をクリア"].exists)
+    }
+
     func testAudioOpensWithoutRequestingAccess() {
       open("音声")
-      let selector = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "入力方式")).firstMatch
+      let selector = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "入力元")).firstMatch
       XCTAssertTrue(selector.waitForExistence(timeout: 5))
       XCTAssertTrue([selector.label, selector.value as? String ?? ""].joined().contains("オフ"))
       XCTAssertFalse(app.alerts.firstMatch.exists)
       capture("audio")
       app.swipeUp()
-      let consent = app.switches["この端末のマイクを使う"].firstMatch
+      let consent = app.switches["プレビュー・配信でこのマイクを使う"].firstMatch
       XCTAssertTrue(consent.waitForExistence(timeout: 5))
       XCTAssertEqual(consent.value as? String, "0")
       XCTAssertFalse(app.alerts.firstMatch.exists)
@@ -63,21 +89,24 @@ import XCTest
     }
 
     func testStandalonePreviewWithoutPairing() {
-      let play = app.buttons["ライブプレビュー"].firstMatch
-      let stop = app.buttons["プレビューを停止"].firstMatch
-      let reason = app.staticTexts["顔追跡が利用できません"]
-      XCTAssertTrue(play.waitForExistence(timeout: 10))
+      // Simulator has no TrueDepth camera. Its error confirms preview started automatically.
+      let reason = app.staticTexts["顔追跡が利用できません"].firstMatch
+      XCTAssertTrue(reason.waitForExistence(timeout: 10))
+      XCTAssertTrue(app.buttons["正面を再設定"].exists)
+      XCTAssertTrue(app.buttons["ペアリング"].exists)
+      capture("standalone")
+      app.buttons["プレビューを一時停止"].tap()
+      let play = app.buttons["プレビューを再生"]
+      XCTAssertTrue(play.waitForExistence(timeout: 5))
+      XCTAssertTrue(reason.waitForNonExistence(timeout: 5))
+      play.tap()
+      XCTAssertTrue(reason.waitForExistence(timeout: 5))
+      app.buttons["設定"].tap()
+      let close = app.buttons["閉じる"].firstMatch
+      XCTAssertTrue(close.waitForExistence(timeout: 5))
+      close.tap()
+      XCTAssertTrue(reason.waitForExistence(timeout: 5))
       XCTAssertFalse(app.alerts.firstMatch.exists)
-      for attempt in 0..<2 {
-        play.tap()
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
-        XCTAssertTrue(reason.waitForExistence(timeout: 5))
-        if attempt == 0 { capture("standalone") }
-        XCTAssertFalse(app.alerts.firstMatch.exists)
-        stop.tap()
-        XCTAssertTrue(play.waitForExistence(timeout: 5))
-        XCTAssertTrue(reason.waitForNonExistence(timeout: 5))
-      }
     }
 
     /// Drags the leading margin of the settings form, so no slider or toggle is moved, and
@@ -87,8 +116,9 @@ import XCTest
     ) {
       let form = app.collectionViews.firstMatch
       XCTAssertTrue(form.waitForExistence(timeout: 5), file: file, line: line)
-      let top = form.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.25))
-      let bottom = form.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.8))
+      let margin: CGFloat = app.frame.width > app.frame.height ? 0.09 : 0.02
+      let top = form.coordinate(withNormalizedOffset: CGVector(dx: margin, dy: 0.25))
+      let bottom = form.coordinate(withNormalizedOffset: CGVector(dx: margin, dy: 0.8))
       let bounds = form.frame.insetBy(dx: 0, dy: 18)
       for _ in 0..<24 {
         var previous = up
@@ -139,6 +169,7 @@ import XCTest
           if delete.exists {
             reveal(delete)
             delete.tap()
+            app.buttons["解析データを削除"].firstMatch.tap()
           }
           reveal(toggle, up: true)
         }
@@ -196,11 +227,11 @@ import XCTest
 
     func testRigProposalsLeaveDraftUntilAccepted() {
       open("表情")
-      let toggle = app.switches["モデル別の最適化を使う"].firstMatch
+      let toggle = app.switches["割り当て候補を表示"].firstMatch
       reveal(toggle)
       XCTAssertEqual(toggle.value as? String, "0")
       let remove = "このモデルの解析データを削除"
-      restoreOff("モデル別の最適化を使う", deleting: remove)
+      restoreOff("割り当て候補を表示", deleting: remove)
       flip(toggle)
 
       let analyze = app.buttons["モデルを解析"].firstMatch
@@ -208,7 +239,9 @@ import XCTest
       XCTAssertTrue(analyze.isEnabled)
       analyze.tap()
       let add = app.buttons["採用した候補を下書きに追加"].firstMatch
-      XCTAssertTrue(add.waitForExistence(timeout: 60))
+      // Analysis inserts rows below the current viewport. A lazy Form exposes them on scroll.
+      XCTAssertTrue(analyze.waitForExistence(timeout: 60))
+      reveal(add)
       XCTAssertFalse(add.isEnabled)
       assertNoDraft()
 
@@ -226,11 +259,12 @@ import XCTest
       // The addition stays in the draft: discard it rather than apply it to the live settings.
       app.buttons["下書きを破棄"].tap()
       assertNoDraft()
-      XCTAssertTrue(add.waitForExistence(timeout: 5))
+      reveal(add)
       XCTAssertTrue(add.isEnabled)
       let delete = app.buttons[remove].firstMatch
       reveal(delete)
       delete.tap()
+      app.buttons["解析データを削除"].firstMatch.tap()
       XCTAssertTrue(add.waitForNonExistence(timeout: 5))
       reveal(toggle, up: true)
       flip(toggle)

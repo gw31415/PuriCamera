@@ -7,13 +7,19 @@ let work = DispatchQueue(label: "dev.amas.PuriCamera.session", qos: .userInitiat
 let port: NWEndpoint.Port = 49722
 let service = "_puricamera._tcp"
 func now() -> Double { ProcessInfo.processInfo.systemUptime }
+let windowsService = "_puriwin._tcp"
+enum Desktop: String, CaseIterable {
+  case mac = "Mac", windows = "Windows"
+  var account: String { self == .mac ? "peer" : "windows.peer.v1" }
+  var discovery: String { self == .mac ? service : windowsService }
+}
 enum Pair {
-  static let query: [String: Any] = [
-    kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: "peer",
+  static func query(_ desktop: Desktop) -> [String: Any] { [
+    kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: desktop.account,
     kSecAttrService as String: "dev.amas.PuriCamera.v1",
-  ]
-  static func load() -> String {
-    var q = query
+  ] }
+  static func load(_ desktop: Desktop = .mac) -> String {
+    var q = query(desktop)
     q[kSecReturnData as String] = true
     var obj: CFTypeRef?
     guard SecItemCopyMatching(q as CFDictionary, &obj) == errSecSuccess, let data = obj as? Data
@@ -23,17 +29,17 @@ enum Pair {
   static func generate() -> String {
     SymmetricKey(size: .bits128).withUnsafeBytes { Data($0).base64EncodedString() }
   }
-  static func save(_ code: String) throws {
+  static func save(_ code: String, for desktop: Desktop = .mac) throws {
     guard let data = Data(base64Encoded: code), data.count == 16 else {
       throw Failure("iPhoneのペアリングコードを入力してください")
     }
-    var q = query
+    var q = query(desktop)
     q[kSecValueData as String] = data
     q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
     let result = SecItemAdd(q as CFDictionary, nil)
     if result == errSecDuplicateItem {
       guard
-        SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == 0
+        SecItemUpdate(query(desktop) as CFDictionary, [kSecValueData as String: data] as CFDictionary) == 0
       else { throw Failure("Keychain更新失敗") }
     } else if result != 0 {
       throw Failure("Keychain保存失敗")
@@ -58,6 +64,14 @@ enum Pair {
 struct Mode: Codable, Equatable {
   var phone = false, usb = false
 }
+struct RenderHealth: Codable {
+  var battery: Int?
+  var lowPower: Bool
+  var renderMS: Double = 0
+
+  var conserving: Bool { lowPower || (battery.map { $0 <= 20 } ?? false) }
+}
+
 struct Packet: Codable {
   var kind: String
   var id = UUID()
@@ -67,6 +81,8 @@ struct Packet: Codable {
   var values: [Float] = []
   var image: Data?
   var heat = 0
+  var automaticRender: Bool?
+  var health: RenderHealth?
   var policy: Route?
   var capabilities: Capabilities?
   var input: WireInput?
@@ -74,6 +90,10 @@ struct Packet: Codable {
   /// modelStart: the receiver's copy the sender means to replace, as an attached-file manifest.
   /// Empty or absent on a new install. Legacy peers cannot replace an existing copy.
   var replacing: String?
+  var videoVersion: Int?
+  var videoSession: UUID?
+  var usage: UUID?
+  var operation: UInt64?
 }
 final class Link {
   let c: NWConnection
@@ -161,5 +181,34 @@ final class Link {
         if !self.dead { self.read(4, true) }
       }
     }
+  }
+}
+
+// Windows v1 has its own packet allowlist. Never route these packets to Studio.
+struct VideoSession {
+  private(set) var session: UUID?
+  private(set) var routes = [UUID: UUID]()
+  private var lastCommit: (UInt64, UUID)?
+  mutating func join(_ link: UUID, _ p: Packet) -> UUID? {
+    guard p.kind == "videoHello", p.videoVersion == 1,
+      routes.count < 2, routes[link] == nil, !routes.values.contains(p.id),
+      p.videoSession == session else { return nil }
+    let token = session ?? UUID()
+    session = token
+    routes[link] = p.id
+    return token
+  }
+  func matches(_ link: UUID, _ p: Packet) -> Bool {
+    routes[link] == p.id && session == p.videoSession
+  }
+  mutating func commit(_ link: UUID, _ p: Packet) -> Bool {
+    guard matches(link, p), let n = p.operation, n > 0 else { return false }
+    if let (last, previous) = lastCommit, n <= last { return n == last && previous == link }
+    lastCommit = (n, link)
+    return true
+  }
+  mutating func leave(_ link: UUID) {
+    routes.removeValue(forKey: link)
+    if routes.isEmpty { self = VideoSession() }
   }
 }

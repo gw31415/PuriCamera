@@ -4,9 +4,23 @@ import SystemExtensions
 
 final class Activation: NSObject, OSSystemExtensionRequestDelegate {
   var note: (String) -> Void = { _ in }
-  func install() {
+  private var maintenance: OSSystemExtensionRequest?
+  private var deferred: OSSystemExtensionRequest?
+
+  func install(update: Bool = false) {
+    let probe = CameraOut()
+    if update {
+      guard probe.viewerCount == 0 else {
+        note("カメラ使用中または状態不明のため更新を保留しました。通話終了後に再実行してください")
+        return
+      }
+    } else if probe.available {
+      note("既存のカメラ拡張を維持しました")
+      return
+    }
     let r = OSSystemExtensionRequest.activationRequest(
       forExtensionWithIdentifier: "dev.amas.PuriCamera.macOS.Camera", queue: .main)
+    if update { maintenance = r }
     r.delegate = self
     OSSystemExtensionManager.shared.submitRequest(r)
   }
@@ -14,7 +28,18 @@ final class Activation: NSObject, OSSystemExtensionRequestDelegate {
     _ request: OSSystemExtensionRequest,
     actionForReplacingExtension existing: OSSystemExtensionProperties,
     withExtension ext: OSSystemExtensionProperties
-  ) -> OSSystemExtensionRequest.ReplacementAction { .replace }
+  ) -> OSSystemExtensionRequest.ReplacementAction {
+    // Recheck after any delay for system approval. Never infer idle from a missing stream.
+    guard CameraUpdate.permitsReplacement(
+      requested: request === maintenance, installed: existing.bundleVersion,
+      bundled: ext.bundleVersion, viewers: CameraOut().viewerCount)
+    else {
+      deferred = request
+      note("既存のカメラ拡張を維持しました。更新が必要な場合は通話終了後に再実行してください")
+      return .cancel
+    }
+    return .replace
+  }
   func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
     note("システム設定でカメラ拡張を許可してください")
   }
@@ -65,11 +90,20 @@ final class CameraOut {
     else { return nil }
     return s?.takeRetainedValue() as String?
   }
-  var available: Bool {
-    ids(UInt32(kCMIOObjectSystemObject), UInt32(kCMIOHardwarePropertyDevices)).contains { d in
+  private var cameraDevice: UInt32? {
+    ids(UInt32(kCMIOObjectSystemObject), UInt32(kCMIOHardwarePropertyDevices)).first { d in
       text(d, UInt32(kCMIODevicePropertyDeviceUID))?.lowercased()
         == cameraID.uuidString.lowercased()
     }
+  }
+  var available: Bool { cameraDevice != nil }
+  var viewerCount: Int? {
+    guard let d = cameraDevice,
+      let sink = ids(d, UInt32(kCMIODevicePropertyStreams)).first(where: {
+        ids($0, UInt32(kCMIOStreamPropertyDirection)).first == 0
+      }), let value = text(sink, 0x6c32_646d)
+    else { return nil }
+    return Int(value)
   }
   func start() throws {
     if queue != nil { return }

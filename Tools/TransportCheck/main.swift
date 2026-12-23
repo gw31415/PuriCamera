@@ -425,8 +425,79 @@ func checkMatrix(_ net: Loopback, mode: Mode, source: MicrophoneSource) throws {
 }
 
 let net = Loopback()
+func checkRenderSelection() throws {
+  let plugged = RenderHealth(lowPower: false)
+  let battery = RenderHealth(battery: 65, lowPower: false)
+  let low = RenderHealth(battery: 20, lowPower: false)
+  let slow = RenderHealth(lowPower: false, renderMS: 34)
+  let wifi = Mode(phone: true, usb: false)
+  let usb = Mode(phone: true, usb: true)
+  func switches(_ mode: Mode, _ mac: RenderHealth, _ phone: RenderHealth) -> Bool {
+    var selector = RenderSelector()
+    return (0...5).contains { selector.evaluate(at: Double($0), mode: mode, mac: mac, phone: phone) }
+  }
+  let acSaver = RenderHealth(lowPower: true)
+  let batterySaver = RenderHealth(battery: 95, lowPower: true)
+  let phoneSaver = RenderHealth(battery: 25, lowPower: true)
+  for mode in [wifi, usb] {
+    try check(switches(mode, acSaver, phoneSaver), "both savers, Mac on AC, phone at 25%")
+    try check(!switches(Mode(phone: false, usb: mode.usb), acSaver, phoneSaver),
+              "keep rendering on powered Mac with both savers active")
+  }
+  try check(switches(wifi, acSaver, battery), "AC saver returns wireless rendering to Mac")
+  try check(!switches(Mode(), acSaver, battery), "AC saver alone does not offload")
+  try check(!switches(Mode(usb: true), acSaver, plugged), "AC saver alone keeps USB renderer")
+  try check(switches(Mode(), batterySaver, plugged), "respect saver on battery")
+  try check(switches(Mode(), RenderHealth(lowPower: true, renderMS: 34), plugged),
+            "AC saver still offloads slow GPU")
+  for wired in [true, false] {
+    for cpu in [true, false] {
+      var pressure = RenderSelector()
+      let local = Mode(phone: false, usb: wired)
+      for second in 0...5 {
+        try check(pressure.evaluate(at: Double(second), mode: local, mac: plugged, phone: plugged,
+                                    cpuBusy: cpu, memoryBusy: !cpu) == (second == 5),
+                  "Mac pressure overrides transport preference")
+      }
+      try check(!pressure.evaluate(at: 42, mode: local, mac: plugged, phone: plugged,
+                                   phoneHot: true, cpuBusy: true), "protect hot phone")
+      for second in 43...50 {
+        try check(!pressure.evaluate(at: Double(second), mode: local, mac: plugged, phone: low,
+                                     memoryBusy: true), "protect discharging phone")
+      }
+    }
+  }
+  var hot = RenderSelector()
+  try check(hot.evaluate(at: 1, mode: Mode(), mac: plugged, phone: plugged, macHot: true),
+            "hot Mac hands off immediately")
+  hot.handoffFailed(at: 2)
+  try check(!hot.evaluate(at: 3, mode: Mode(), mac: plugged, phone: plugged, macHot: true),
+            "failed handoff backs off")
+  try check(switches(wifi, plugged, plugged), "avoid wireless video")
+  try check(!switches(usb, plugged, plugged), "keep USB renderer on tie")
+  try check(switches(usb, plugged, battery), "USB can still discharge")
+  try check(switches(Mode(phone: false, usb: true), battery, plugged), "prefer powered phone")
+  try check(!switches(wifi, low, plugged), "protect low Mac battery")
+  try check(switches(usb, battery, low), "protect low phone battery")
+  try check(switches(usb, plugged, slow), "phone encoder misses budget")
+  var selector = RenderSelector()
+  for second in 0...5 {
+    try check(selector.evaluate(at: Double(second), mode: Mode(), mac: slow, phone: plugged)
+              == (second == 5), "sustained GPU load")
+  }
+  for second in 6...45 {
+    try check(!selector.evaluate(at: Double(second), mode: wifi, mac: plugged, phone: plugged),
+              "idle GPU does not imply recovery")
+  }
+  try check(selector.evaluate(at: 46, mode: wifi, mac: plugged, phone: plugged, phoneHot: true),
+            "thermal override")
+  try check(!selector.evaluate(at: 47, mode: wifi, mac: plugged, phone: plugged,
+                               macHot: true, phoneHot: true), "avoid hot destination")
+}
+
 var failed: String?
 do {
+  try checkRenderSelection()
   try net.start()
   try checkQueues(net)
   try checkWire(net)

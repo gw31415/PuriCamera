@@ -12,18 +12,21 @@ final class ExpressionDraft: ObservableObject {
   @Published private(set) var loaded = false
 
   init() {
-    #if os(iOS)
-      work.async {
-        let state = Adaptation.shared.state
-        let options = DeviceExpressionOptions(
-          inference: Inference.shared.options, enabled: state.enabled, strength: state.strength)
-        DispatchQueue.main.async {
-          self.device = options
-          self.appliedDevice = options
-          self.loaded = true
-        }
+    work.async {
+      let state = Adaptation.shared.state
+      let options = DeviceExpressionOptions(
+        inference: Inference.shared.options, enabled: state.enabled, strength: state.strength)
+      DispatchQueue.main.async {
+        self.device = options
+        self.appliedDevice = options
+        self.loaded = true
       }
-    #endif
+    }
+  }
+
+  func receive(_ options: DeviceExpressionOptions) {
+    if changes == nil { device = options }
+    appliedDevice = options
   }
 
   func confirm(_ options: DeviceExpressionOptions) {
@@ -36,6 +39,23 @@ final class ExpressionDraft: ObservableObject {
   }
 
   var changes: DeviceExpressionOptions? { device == appliedDevice ? nil : device }
+  var deviceChangeLabels: [String] {
+    var labels: [String] = []
+    if device.enabled != appliedDevice.enabled { labels.append("個人校正 › 個人校正を使う") }
+    if device.strength != appliedDevice.strength { labels.append("個人校正 › 強さ") }
+    for feature in InferenceFeature.allCases {
+      let name: String
+      switch feature {
+      case .voiceShape: name = "声から口の形を推定"
+      case .style: name = "表情の演出を補う"
+      case .events: name = "笑い声・ため息"
+      }
+      let current = device.inference[feature], saved = appliedDevice.inference[feature]
+      if current.enabled != saved.enabled { labels.append(name) }
+      if current.strength != saved.strength { labels.append(name + " › 強さ") }
+    }
+    return labels
+  }
   var dirty: Bool { changes != nil || !ProfileMerge.same(base, draft) }
   /// Follows the applied settings while there is nothing to lose.
   func sync(_ latest: Profile) {
@@ -89,7 +109,7 @@ private func ruleIssue(_ rule: ExpressionRule, _ axes: [String: ExpressionAxis])
 
 private func channelName(_ id: String) -> String {
   guard let c = ExpressionChannel.dictionary[id] else { return id.isEmpty ? "なし" : id }
-  return c.group + " ・ " + c.name
+  return c.group + "・" + c.name
 }
 
 /// Menus over the channel dictionary, by kind and then group.
@@ -126,12 +146,15 @@ private struct ChannelPicker: View {
         ChannelMenu { id = $0.id }
       }
     }
-    TextField("チャンネルID", text: $id).autocorrectionDisabled()
+    let field = optional ? "発動条件の入力ID" : "入力ID"
+    LabeledContent(field) {
+      TextField(field, text: $id).autocorrectionDisabled()
       #if os(iOS)
         .textInputAutocapitalization(.never)
       #endif
+    }
     if !id.isEmpty && ExpressionChannel.dictionary[id] == nil {
-      Text("このバージョンでは未対応のIDです。設定は保持されます。").font(.caption).foregroundStyle(.secondary)
+      Text("\(field)を確認してください。このバージョンでは使えないIDです。設定は保持されます。").font(.caption).foregroundStyle(.secondary)
     }
   }
 }
@@ -140,9 +163,10 @@ private struct ActionPicker: View {
   let title: LocalizedStringKey
   @Binding var selection: String
   let actions: [String]
+  var allowsNone = true
   var body: some View {
     Picker(title, selection: $selection) {
-      Text("なし").tag("")
+      if allowsNone { Text("なし").tag("") }
       ForEach(actions, id: \.self) { Text($0).tag($0) }
       // Actions are shared between models; keep one this model does not have.
       if !selection.isEmpty && !actions.contains(selection) {
@@ -191,7 +215,8 @@ private struct RuleEditor: View {
         Text(LocalizedStringKey($0.rawValue)).tag($0)
       }
     }
-    Stepper("優先順位 \(rule.priority)", value: $rule.priority, in: -999...999)
+    Stepper("優先度 \(rule.priority)", value: $rule.priority, in: -999...999)
+    Text("加重平均を先に計算し、ほかの入力は数字が小さい順に適用します。上書きでは大きい数字の入力が後から反映されます。").font(.caption)
     ChannelPicker(title: "発動条件", id: $rule.condition, optional: true)
     if !rule.condition.isEmpty {
       let c = ExpressionChannel.dictionary[rule.condition]
@@ -201,6 +226,7 @@ private struct RuleEditor: View {
 }
 
 struct ExpressionPage: View {
+  @ObservedObject private var calibration = AdaptationModel.shared
   @ObservedObject var studio = Studio.shared
   @ObservedObject var store = ExpressionDraft.shared
   @Environment(\.scenePhase) private var phase
@@ -230,13 +256,6 @@ struct ExpressionPage: View {
           || ruleIssue($0, axes) == nil
       })
       && s.gestures.allSatisfy { saved.gestures.contains($0) || $0.release <= $0.start }
-  }
-  private var canEdit: Bool {
-    #if os(macOS)
-      studio.connected
-    #else
-      true
-    #endif
   }
   private func refresh(reveal: Bool = false) {
     guard visible else { return }
@@ -318,13 +337,23 @@ struct ExpressionPage: View {
         #else
           Button("プレビューを表示", systemImage: "macwindow") { refresh(reveal: true) }
         #endif
-        if store.dirty && !stale && valid {
-          Toggle("適用前と比較", isOn: $before).toggleStyle(.button)
+        #if os(macOS)
+          let canPreviewDraft = !ProfileMerge.same(store.base, store.draft)
+          if store.changes != nil {
+            Text("次の設定は、Macでは「変更を適用」を押した後に映像で確認できます。")
+              .font(.caption)
+            Text(store.deviceChangeLabels.joined(separator: "、")).font(.caption)
+          }
+        #else
+          let canPreviewDraft = store.dirty
+        #endif
+        if canPreviewDraft && !stale && valid {
+          Button(before ? "調整中に戻る" : "適用前と比較") { before.toggle() }
         }
-        Text(stale ? "適用済みの最新設定を表示中" : before || !valid ? "適用前を表示中" : "自分だけのプレビュー")
+        Text(stale || !canPreviewDraft ? "適用済みの設定を表示中" : before || !valid ? "適用前を表示中" : "プレビュー中（配信には未反映）")
           .font(.caption).foregroundStyle(.secondary)
       } else {
-        Label("接続すると動きを確認できます", systemImage: "info.circle").font(.callout)
+        Label("MacとiPhoneを接続すると動きを確認できます。", systemImage: "info.circle").font(.callout)
       }
     }
   }
@@ -341,12 +370,17 @@ struct ExpressionPage: View {
   private var actions: some View {
     VStack(spacing: 8) {
       Group {
-        if studio.pending { Text("設定の反映を待っています") }
-        else if stale { Text("「設定の競合」で変更を確認するか、下書きを破棄してください") }
-        else if !valid { Text("赤字の項目を確認してください").foregroundStyle(.red) }
-        else if !store.dirty { Text("未適用の変更はありません") }
-        else if !canEdit { Text("下書きは残ります。iPhoneに接続すると適用できます。") }
-        else { Text("下書きに未適用の変更があります") }
+        if settings.wrappedValue.preset == .legacy {
+          Text("「互換」では割り当てや演出は反映されません。").font(.caption)
+        }
+        if calibration.state.hasCandidate {
+          Text("個人校正の収録結果は「収録結果を適用」で保存してください。画面を離れると消えます。")
+        }
+        if studio.pending { Text("設定の反映を待っています。") }
+        else if stale { Text("「設定の競合」で下書きを更新できるか確認してください。") }
+        else if !valid { Text("モデル別の割り当てやジェスチャーを開き、赤字の項目を確認してください。").foregroundStyle(.red) }
+        else if !store.dirty { Text("下書きに未適用の変更はありません。") }
+        else { Text("表情の設定は画面を離れても下書きに残ります。") }
       }.font(.caption)
       let layout =
         scrollingActions ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout())
@@ -357,7 +391,7 @@ struct ExpressionPage: View {
           .disabled(!store.dirty && !stale)
         if !scrollingActions { Spacer() }
         Button("変更を適用") { studio.apply(store.draft, device: store.changes) }.buttonStyle(.borderedProminent)
-          .disabled(!store.dirty || !valid || stale || studio.pending || !canEdit)
+          .disabled(!store.dirty || !valid || stale || studio.pending)
       }.controlSize(.large)
     }.padding(.horizontal).padding(.vertical, 12)
   }
@@ -375,22 +409,22 @@ struct ExpressionPage: View {
       basics
       InferenceSettings()
       AdaptationSettings()
+      neutral
       manual
+      gestures
+      triggers
       mapping
       if let file {
         RigSettings(file: file, profile: $store.draft).id(file.id)
       }
-      gestures
-      triggers
-      neutral
     }.formStyle(.grouped)
   }
 
-  private func changes(_ title: LocalizedStringKey, _ paths: [String]) -> some View {
-    LabeledContent(title) {
+  private func changes(_ title: LocalizedStringKey, _ paths: [String], extra: [String] = []) -> some View {
+    let labels = Set(paths.map { ProfileMerge.label($0, profiles: [store.draft, studio.selection, store.base]) } + extra)
+    return LabeledContent(title) {
       Text(
-        paths.isEmpty
-          ? "なし" : Array(Set(paths.map(ProfileMerge.label))).sorted().joined(separator: "\n"))
+        labels.isEmpty ? "なし" : labels.sorted().joined(separator: "\n"))
     }
   }
 
@@ -399,12 +433,12 @@ struct ExpressionPage: View {
     return Section("設定の競合") {
       Label("編集中に設定が更新されました。下書きは残っています。", systemImage: "arrow.triangle.2.circlepath")
       if let merge {
-        changes("下書きの変更", merge.mine)
+        changes("下書きの変更", merge.mine, extra: store.deviceChangeLabels)
         changes("編集中に変更された設定", merge.theirs)
         if !merge.conflicts.isEmpty { changes("両方で変更（下書きを優先）", merge.conflicts) }
-        Button("最新の設定に下書きの変更を重ねる") { store.rebase(studio.selection) }
+        Button("最新の設定を基に下書きを更新") { store.rebase(studio.selection) }
       } else {
-        Text("最新の設定に変更を重ねられません。下書きを破棄すると最新の設定に戻ります。")
+        Text("最新の設定を基に下書きを更新できません。下書きを破棄すると最新の設定に戻ります。")
       }
     }
   }
@@ -420,17 +454,19 @@ struct ExpressionPage: View {
       Text(
         settings.wrappedValue.preset == .legacy
           ? "「互換」は以前の動きを保ちます。割り当てや演出を使うには、別のプリセットを選んでください。"
-          : "プリセットはマイクの許可と固定値を変更しません。感度と反転は顔入力で調整します。")
+          : "プリセットはマイクの許可と固定値を変更しません。顔の動きの感度と反転は「顔の動き」で調整します。")
     }
     Section("自然な動き・リップシンク") {
-      AdjustmentRow("動きの強度", settings.intensity, 0...1)
+      AdjustmentRow("動きの強さ", settings.intensity, 0...1)
       AdjustmentRow("呼吸の深さ", settings.breath, 0...1)
       AdjustmentRow("呼吸の周期（秒）", settings.period, 0.5...10)
       AdjustmentRow("視線の微動", settings.saccade, 0...0.2)
-      AdjustmentRow("体が頭に遅れる時間（秒）", settings.bodyLag, 0...0.5)
-      AdjustmentRow("口の開きに使う音声の割合", settings.lipSync, 0...1)
+      AdjustmentRow("頭の動きに対する体の遅れ（秒）", settings.bodyLag, 0...0.5)
+      AdjustmentRow("口の開きに使う音声の割合（%）", Binding(
+        get: { settings.wrappedValue.lipSync * 100 },
+        set: { settings.wrappedValue.lipSync = $0 / 100 }), 0...100)
       Toggle(
-        "口の形のマイナス側を唇の丸めに使う",
+        "口の形の値がマイナスのとき、唇を丸める（このモデルのみ）",
         isOn: Binding(
           get: { settings.wrappedValue.rounding[model] == true },
           set: { settings.wrappedValue.rounding[model] = $0 ? true : nil }))
@@ -490,7 +526,7 @@ struct ExpressionPage: View {
           ForEach(rules.wrappedValue.filter { $0.output == output }) { item in
             DisclosureGroup(channelName(item.input)) {
               RuleEditor(rule: rule(item), parameter: parameter)
-              Button("この割り当てを削除", role: .destructive) {
+              Button("この入力を削除", role: .destructive) {
                 rules.wrappedValue.removeAll { $0.id == item.id }
               }
             }
@@ -498,7 +534,7 @@ struct ExpressionPage: View {
               Text(LocalizedStringKey(issue)).font(.caption).foregroundStyle(.red)
             }
           }
-          Button("入力を追加", systemImage: "plus") { add(output) }
+          Button("入力を追加（初期入力は口の開き）", systemImage: "plus") { add(output) }
         }
       }
       if parameters.isEmpty {
@@ -506,7 +542,7 @@ struct ExpressionPage: View {
       } else if unused.isEmpty {
         Text("すべての出力に割り当てがあります。入力は各出力を開いて追加できます。")
       } else {
-        Menu("出力パラメータを追加", systemImage: "plus") {
+        Menu("出力パラメータを追加（初期入力は口の開き）", systemImage: "plus") {
           ForEach(Array(Set(unused.map(\.group))).sorted(), id: \.self) { group in
             Menu(group) {
               ForEach(unused.filter { $0.group == group }) { p in
@@ -517,9 +553,9 @@ struct ExpressionPage: View {
         }
       }
     } header: {
-      Text("モデル別の割り当て ・ " + (file?.name ?? ""))
+      Text("モデル別の割り当て・" + (file?.name ?? ""))
     } footer: {
-      Text("割り当てはLive2D調整の連動より優先されます。固定値は常に最優先です。")
+      Text("「Live2Dパラメータ」で固定値を指定すると、その値が最優先されます。固定値がない場合は、連動よりもこの割り当てが優先されます。")
     }
   }
 
@@ -535,25 +571,26 @@ struct ExpressionPage: View {
 
   private var gestures: some View {
     Section("ジェスチャー") {
+      Text("入力がしきい値に達すると表情やモーションが始まります。動作を続ける時間や再発動までの待ち時間を設定できます。").font(.callout)
       ForEach(settings.wrappedValue.gestures) { item in
         let g = gestureBinding(item)
         DisclosureGroup(
           channelName(item.input) + " → " + (item.action.isEmpty ? "なし" : item.action)
         ) {
           ChannelPicker(title: "入力", id: g.input)
-          ActionPicker(title: "発動する動作", selection: g.action, actions: file?.actionIDs ?? [])
+          ActionPicker(title: "表情・モーション", selection: g.action, actions: file?.actionIDs ?? [])
           AdjustmentRow("開始しきい値", g.start, 0...1)
           AdjustmentRow("解除しきい値", g.release, 0...1)
-          AdjustmentRow("最短持続（秒）", g.hold, 0...2)
-          AdjustmentRow("再発動待ち（秒）", g.cooldown, 0...5)
+          AdjustmentRow("最短の持続時間（秒）", g.hold, 0...2)
+          AdjustmentRow("再発動までの待ち時間（秒）", g.cooldown, 0...5)
           AdjustmentRow("フェード（秒）", g.fade, 0...2)
-          TextField("排他グループ", text: g.group)
+          LabeledContent("排他グループ") { TextField("グループ名", text: g.group) }
           Button("このジェスチャーを削除", role: .destructive) {
             settings.wrappedValue.gestures.removeAll { $0.id == item.id }
           }
         }
         if item.release > item.start {
-          Text("解除しきい値は開始しきい値以下にしてください").font(.caption).foregroundStyle(.red)
+          Text("解除しきい値は開始しきい値以下にしてください。").font(.caption).foregroundStyle(.red)
         }
       }
       Button("ジェスチャーを追加", systemImage: "plus") {
@@ -565,16 +602,17 @@ struct ExpressionPage: View {
   private var triggers: some View {
     let keys = settings.wrappedValue.actions.keys.filter { $0 != "manual.always" }.sorted()
     let available = file?.actionIDs ?? []
-    return Section("入力の強さで表示") {
+    return Section("入力の強さに応じて表情・モーションを表示") {
       ForEach(keys, id: \.self) { key in
         DisclosureGroup(channelName(key)) {
-          ActionPicker(title: "表情・モーション", selection: action(key), actions: available)
-          Text("「なし」を選ぶとこの入力を削除します。").font(.caption)
+          ActionPicker(title: "表情・モーション", selection: action(key), actions: available, allowsNone: false)
+          Button("この入力を削除", role: .destructive) { action(key).wrappedValue = "" }
         }
       }
       let used = Set(settings.wrappedValue.actions.keys)
       if let first = available.first {
         if ExpressionChannel.all.contains(where: { !used.contains($0.id) }) {
+          Text("追加した入力には、最初の表情・モーションが設定されます。入力を開いて変更できます。").font(.caption)
           Menu("入力を追加", systemImage: "plus") {
             ChannelMenu(excluding: used) { c in settings.wrappedValue.actions[c.id] = first }
           }
@@ -589,6 +627,7 @@ struct ExpressionPage: View {
 
   private var neutral: some View {
     Section("中立値の補正") {
+      Text("ここでは表情に使う入力の基準値を手動で調整します。目や口などのずれは「顔の動き」で項目ごとに、収録した表情に合わせる場合は「個人校正」で調整してください。").font(.callout)
       ForEach(settings.wrappedValue.neutral.keys.sorted(), id: \.self) { key in
         let c = ExpressionChannel.dictionary[key]
         AdjustmentRow(

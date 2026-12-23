@@ -1,0 +1,7 @@
+cryptography==51.0.1
+zeroconf==0.154.1
+av==19.1.0
+numpy==2.5.5
+pyvirtualcam==0.15.0
+ifaddr==0.2.0
+pywin32==312; sys_platform == "win32"

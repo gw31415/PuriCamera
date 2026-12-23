@@ -239,7 +239,17 @@ final class AudioCapture {
   private let sink: AudioSink
   private let extractor: AudioFeatureExtractor?
   private let calibration = VoiceCalibration()
-  private let store = VoiceProfileStore()
+  let store = VoiceProfileStore()
+  func reloadLearning() {
+    extractor?.setProfile(store.profile(for: profileKey))
+    refreshStored()
+    publish()
+  }
+  private func learningChanged() {
+    guard let id = store.identifier(profileKey) else { return }
+    Studio.shared.mark("mic." + id, deleted: store.profile(for: profileKey) == nil)
+    Studio.shared.announce()
+  }
   private let consentKey = "audio.consent", inputKey = "audio.input"
   private var demand = false
   private var learning: (token: UUID, state: AudioLearningState, since: Double)? {
@@ -412,10 +422,11 @@ final class AudioCapture {
       Self.permission() == .granted, currentInput()?.id == state.input?.id
     else { return cancelLearning() }
     if pending.accept(id, input: profileKey, into: store) {
+      learningChanged()
       extractor?.setProfile(pending.profile)
       state.issue = ""
     } else {
-      state.issue = "学習内容を保存できませんでした"
+      state.issue = "学習結果を保存できませんでした"
     }
     discardCandidate()
     refreshStored()
@@ -425,10 +436,11 @@ final class AudioCapture {
   func restoreLearning() {
     cancelLearning()
     guard store.restore(for: profileKey) else {
-      state.issue = "以前の学習内容に戻せませんでした"
+      state.issue = "以前の学習結果に戻せませんでした"
       publish()
       return
     }
+    learningChanged()
     extractor?.setProfile(store.profile(for: profileKey))
     state.issue = ""
     refreshStored()
@@ -438,10 +450,11 @@ final class AudioCapture {
   func resetLearning() {
     cancelLearning()
     guard store.remove(for: profileKey) else {
-      state.issue = "学習内容を削除できませんでした"
+      state.issue = "学習結果を削除できませんでした"
       publish()
       return
     }
+    learningChanged()
     extractor?.setProfile(nil)
     state.issue = ""
     refreshStored()

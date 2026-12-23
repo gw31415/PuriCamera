@@ -1,5 +1,6 @@
 import CoreVideo
 import CryptoKit
+import ImageIO
 import MetalKit
 
 struct Failure: LocalizedError {
@@ -79,7 +80,93 @@ final class Avatar {
     return a
   }
 }
+final class CameraBackground {
+  private static let file = URL.applicationSupportDirectory
+    .appending(path: "PuriCamera/background.jpg")
+  // Session queue owns mutations. Render queues receive immutable snapshots.
+  static var current = (try? Data(contentsOf: file)).flatMap(CameraBackground.init)
+
+  static func save(_ image: CameraBackground?) throws {
+    if let image {
+      try FileManager.default.createDirectory(
+        at: file.deletingLastPathComponent(),
+        withIntermediateDirectories: true)
+      try image.data.write(to: file, options: .atomic)
+    } else if FileManager.default.fileExists(atPath: file.path) {
+      try FileManager.default.removeItem(at: file)
+    }
+  }
+
+  let data: Data
+  let image: CGImage
+
+  init?(_ data: Data) {
+    guard data.count <= 2_000_000,
+      let source = CGImageSourceCreateWithData(data as CFData, nil),
+      let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      properties[kCGImagePropertyPixelWidth] as? Int == 1280,
+      properties[kCGImagePropertyPixelHeight] as? Int == 720,
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    else { return nil }
+    self.image = image
+    self.data = data
+  }
+
+  static func prepare(_ data: Data) throws -> CameraBackground {
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: 4096,
+    ]
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+      let context = CGContext(
+        data: nil, width: 1280, height: 720, bitsPerComponent: 8,
+        bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { throw Failure("背景に使える画像ファイルを1枚選んでください。") }
+    let scale = max(1280 / CGFloat(image.width), 720 / CGFloat(image.height))
+    let w = CGFloat(image.width) * scale
+    let h = CGFloat(image.height) * scale
+    context.setFillColor(red: 0.12, green: 0.18, blue: 0.26, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: (1280 - w) / 2, y: (720 - h) / 2, width: w, height: h))
+    let jpeg = NSMutableData()
+    guard let result = context.makeImage(),
+      let output = CGImageDestinationCreateWithData(jpeg, "public.jpeg" as CFString, 1, nil)
+    else { throw Failure("背景画像を変換できませんでした。") }
+    CGImageDestinationAddImage(
+      output, result,
+      [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary)
+    guard CGImageDestinationFinalize(output), let background = CameraBackground(jpeg as Data)
+    else { throw Failure("背景画像を変換できませんでした。") }
+    return background
+  }
+
+  func texture(_ device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
+    let desc = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+    desc.storageMode = .shared
+    guard let texture = device.makeTexture(descriptor: desc),
+      let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
+          | CGImageAlphaInfo.premultipliedFirst.rawValue),
+      let bytes = context.data
+    else { return nil }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    texture.replace(
+      region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+      withBytes: bytes, bytesPerRow: width * 4)
+    return texture
+  }
+}
+
 final class Renderer {
+  private var background: CameraBackground?
+  private var backdrop: MTLTexture?
   private(set) var gpuTime = 0.0
   let avatar: Avatar, device: MTLDevice, queue: MTLCommandQueue
   var textures = [MTLTexture](), states = [MTLRenderPipelineState]()
@@ -121,7 +208,7 @@ final class Renderer {
       states.append(try d.makeRenderPipelineState(descriptor: p))
     }
   }
-  func draw(_ values: [Float]) -> CVPixelBuffer? {
+  func draw(_ values: [Float], background: CameraBackground? = nil) -> CVPixelBuffer? {
     let p = avatar.model
     guard values.count == avatar.count, values.allSatisfy({ $0.isFinite }),
       let b = pixel(width, height),
@@ -168,7 +255,17 @@ final class Renderer {
       enc.drawIndexedPrimitives(
         type: .triangle, indexCount: k, indexType: .uint16, indexBuffer: ib, indexBufferOffset: 0)
     }
-    var e = begin(target, true)
+    if self.background !== background {
+      self.background = background
+      backdrop = background?.texture(device, width: width, height: height)
+    }
+    var clear = true
+    if let backdrop, let blit = cb.makeBlitCommandEncoder() {
+      blit.copy(from: backdrop, to: target)
+      blit.endEncoding()
+      clear = false
+    }
+    var e = begin(target, clear)
     for i in (0..<Int(csmGetDrawableCount(p))).sorted(by: { order[$0] < order[$1] })
     where csmGetDrawableDynamicFlags(p)[i] & 1 != 0 {
       let count = Int(csmGetDrawableMaskCounts(p)[i])

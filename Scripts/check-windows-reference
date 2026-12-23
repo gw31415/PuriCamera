@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p .build
+xcrun swiftc -module-cache-path .build/modules -import-objc-header Shared/Imports.h -I Core Shared/Link.swift Shared/Enrollment.swift Shared/InputFrame.swift Tools/WindowsCheck/main.swift -Xcc -DPSM_COMPAT_VERSION=0x05010000L -Xlinker -dead_strip -o .build/check-windows
+"${PYTHON:-python3}" Tools/WindowsReference/test_receiver.py

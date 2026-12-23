@@ -9,18 +9,21 @@ func previewVisible(_ phase: ScenePhase) -> Bool {
   #endif
 }
 
-enum Page: String, CaseIterable, Identifiable, Hashable {
-  case face = "顔入力"
-  case parameters = "Live2D"
+enum Page: String, Identifiable, Hashable {
+  static let customizationTitle = "アバターの設定"
+  static let customization: [Page] = [.face, .expression, .audio, .parameters, .models]
+
+  case face = "顔の動き"
+  case parameters = "Live2Dパラメータ"
   case expression = "表情"
   case audio = "音声"
-  case models = "モデル"
+  case models = "モデル管理"
   case pair = "ペアリング"
-  case settings = "設定"
+  case settings = "一般"
   var id: String { rawValue }
   var icon: String {
     switch self {
-    case .face: return "faceid"
+    case .face: return "person.crop.circle"
     case .parameters: return "slider.horizontal.3"
     case .expression: return "face.smiling"
     case .audio: return "mic"
@@ -30,16 +33,38 @@ enum Page: String, CaseIterable, Identifiable, Hashable {
     }
   }
 }
+
+struct StreamingModelRow: View {
+  var body: some View {
+    LabeledContent("配信モデル") { ModelPicker() }
+  }
+}
+
+struct StreamingHint: View {
+  var body: some View {
+    Text("Macの通話・配信アプリで、カメラとして「PuriCamera」を選んでください。")
+      .font(.caption).foregroundStyle(.secondary)
+  }
+}
+
+struct BackgroundHint: View {
+  var body: some View {
+    Text("画像の中央を16:9に切り抜きます。背景画像を変更または削除すると、ペアリングした端末にも反映されます。")
+      .font(.caption).foregroundStyle(.secondary)
+  }
+}
+
 struct RoutePicker: View {
   @Binding var route: Route
-  @Binding var phone: Bool
+  @Binding var phone: Bool?
   var body: some View {
     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 12) {
       GridRow {
         Text("描画する端末")
         Picker("描画する端末", selection: $phone) {
-          Text("Mac").tag(false)
-          Text("iPhone").tag(true)
+          Text("自動").tag(Bool?.none)
+          Text("Mac").tag(Bool?.some(false))
+          Text("iPhone").tag(Bool?.some(true))
         }
       }
       GridRow {
@@ -49,11 +74,14 @@ struct RoutePicker: View {
         }
       }
     }.font(.callout).pickerStyle(.segmented).labelsHidden()
+    Text("アバターの映像を作る端末を選びます。「自動」では端末の温度や電源の状態、接続方法に応じて切り替わります。")
+      .font(.caption).foregroundStyle(.secondary)
   }
 }
 struct Monitor: View {
   @ObservedObject var display = Studio.shared.preview
   var key: String?
+  var fullScreen = false
   var body: some View {
     Color(red: 0.12, green: 0.18, blue: 0.26)
       .aspectRatio(16 / 9, contentMode: .fit)
@@ -73,7 +101,7 @@ struct Monitor: View {
         }
       }
       #if os(iOS)
-        .clipShape(.rect(cornerRadius: 17))
+        .clipShape(.rect(cornerRadius: fullScreen ? 0 : 17))
       #endif
   }
 }
@@ -91,192 +119,53 @@ private struct BadgeImage: View {
   }
 }
 
-private struct BadgeFrame: View {
-  @ObservedObject var display = Studio.shared.preview
-  var body: some View {
-    GeometryReader { area in
-      if let image = display.image {
-        BadgeImage(image: image)
-      } else {
-        Circle().fill(.black.opacity(0.6)).overlay { ProgressView().tint(.white) }
+private struct ModelChoiceDialog: ViewModifier {
+  @Binding var choice: ModelFile?
+  @ObservedObject private var studio = Studio.shared
+
+  func body(content: Content) -> some View {
+    content.confirmationDialog(
+      "配信モデルを切り替えますか？",
+      isPresented: Binding(get: { choice != nil }, set: { if !$0 { choice = nil } }),
+      titleVisibility: .visible, presenting: choice
+    ) { m in
+      Button(m.name + " を使用") {
+        var p = studio.selection
+        p.model = m.id
+        studio.apply(p)
       }
     }
-    .allowsHitTesting(false)
   }
 }
 
-struct InlineModel: View {
-  @ObservedObject var studio = Studio.shared
-  @Environment(\.scenePhase) private var phase
-  @State private var token = UUID()
-  @State private var playing = false
-  @State private var visible = false
-  var covered = false
-  var compact = false
-
-  private var available: Bool { studio.previewAvailable && studio.editorOwner == nil && !covered }
-  private var showing: Bool { playing && available && visible && previewVisible(phase) }
-  private func sync() {
-    #if os(macOS)
-      FloatingPreview.shared.inline(showing)
-    #else
-      studio.watch(token, showing ? studio.selection : nil)
-    #endif
-  }
-  private var avatar: some View {
-    ModelBadge(file: studio.selected)
-      .overlay { if showing { BadgeFrame() } }
-      .overlay(Circle().strokeBorder(.white, lineWidth: compact ? 2 : 3))
-      .compositingGroup()
-      .shadow(color: .blue.opacity(0.14), radius: 10, y: 4)
-      #if os(iOS)
-        .overlay {
-          if available {
-            GeometryReader { g in
-              let side = min(g.size.width, g.size.height)
-              let diameter = min(48, side * 0.29)
-              let center = side * 0.84
-              ZStack {
-                Circle().fill(Color.accentColor.gradient)
-                Image(systemName: showing ? "pause.fill" : "play.fill")
-                  .font(.system(size: diameter * 0.4, weight: .semibold))
-                  .foregroundStyle(.white)
-                  .offset(x: showing ? 0 : diameter * 0.025)
-              }
-              .frame(width: diameter, height: diameter)
-              .overlay(Circle().strokeBorder(.white, lineWidth: diameter * 0.07))
-              .compositingGroup()
-              .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
-              .position(x: center, y: center)
-              .accessibilityHidden(true)
-            }
-          }
-        }
-      #endif
-  }
-  private var caption: some View {
-    VStack(spacing: compact ? 10 : 6) {
-      Menu {
-        ForEach(studio.models) { item in
-          Button {
-            var next = studio.selection
-            next.model = item.id
-            studio.apply(next)
-          } label: {
-            if studio.selection.model == item.id {
-              Label(item.name, systemImage: "checkmark")
-            } else {
-              Text(studio.canPreviewModel(item.id) ? item.name : item.name + "（未同期）")
-            }
-          }.disabled(studio.selection.model == item.id || !studio.canPreviewModel(item.id))
-        }
-      } label: {
-        HStack(spacing: 5) {
-          Text(studio.selected?.name ?? "PuriCamera").lineLimit(1).minimumScaleFactor(0.75)
-          Image(systemName: "chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(
-            .secondary)
-        }.font(compact ? .headline : .title2.bold()).foregroundStyle(.primary)
-      }.menuIndicator(.hidden).disabled(!studio.previewAvailable || studio.pending)
-        #if os(macOS)
-          .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
-        #endif
-      if available {
+struct ModelPicker: View {
+  @State private var choice: ModelFile?
+  @ObservedObject private var studio = Studio.shared
+  var body: some View {
+    Menu {
+      ForEach(studio.models) { item in
         Button {
-          playing.toggle()
+          choice = item
         } label: {
-          Label(
-            showing ? "プレビューを停止" : "ライブプレビュー",
-            systemImage: showing ? "pause.circle.fill" : "play.circle.fill"
-          )
-          .foregroundStyle(.blue).font(.subheadline.weight(.medium))
-        }.buttonStyle(.plain)
-      } else if studio.editorOwner != nil {
-        Text("調整中").font(.caption).foregroundStyle(.secondary)
-      }
-    }
-  }
-  var body: some View {
-    Group {
-      #if os(macOS)
-        HStack(spacing: 12) {
-          Button {
-            FloatingPreview.shared.toggle()
-          } label: {
-            avatar.frame(width: 148, height: 148).contentShape(Circle())
-          }.buttonStyle(.plain).accessibilityLabel("プレビューウインドウを開閉").help("プレビューウインドウを開閉")
-          caption
-        }
-      #else
-        VStack(spacing: 12) {
-          Button {
-            playing.toggle()
-          } label: {
-            avatar.contentShape(Circle())
-          }.buttonStyle(.plain).disabled(!available)
-            .accessibilityLabel(showing ? "プレビューを停止" : "ライブプレビュー")
-          caption.layoutPriority(1)
-        }
-      #endif
-    }
-    .onAppear {
-      visible = true
-      sync()
-    }
-    .onDisappear {
-      visible = false
-      playing = false
-      sync()
-    }
-    .onChange(of: showing) { _, _ in sync() }
-    #if os(macOS)
-      .onChange(of: studio.connected) { _, connected in if !connected { playing = false } }
-    #endif
-    .onChange(of: studio.selection) { _, _ in if showing { sync() } }
-    #if os(macOS)
-      .background(
-        MenuVisibility { shown in
-          visible = shown
-          if !shown {
-            playing = false
-            sync()
+          if studio.selection.model == item.id {
+            Label(item.name, systemImage: "checkmark")
+          } else {
+            Text(studio.canPreviewModel(item.id) ? item.name : item.name + "（未同期）")
           }
-        })
-    #endif
+        }.disabled(studio.selection.model == item.id || !studio.canPreviewModel(item.id))
+      }
+    } label: {
+      HStack(spacing: 5) {
+        Text(studio.selected?.name ?? "未選択").lineLimit(1).minimumScaleFactor(0.75)
+        Image(systemName: "chevron.up.chevron.down").font(.caption.bold()).foregroundStyle(
+          .secondary)
+      }.font(.headline).foregroundStyle(.primary)
+    }.modifier(ModelChoiceDialog(choice: $choice)).menuIndicator(.hidden).disabled(!studio.previewAvailable || studio.pending)
+      #if os(macOS)
+        .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
+      #endif
   }
 }
-
-#if os(macOS)
-  // MenuBarExtra may retain its SwiftUI hierarchy while the menu is hidden.
-  private struct MenuVisibility: NSViewRepresentable {
-    let changed: (Bool) -> Void
-    init(_ changed: @escaping (Bool) -> Void) { self.changed = changed }
-    final class Observer: NSView {
-      var changed: ((Bool) -> Void)?
-      override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        NotificationCenter.default.removeObserver(self)
-        if let window {
-          NotificationCenter.default.addObserver(
-            self, selector: #selector(refresh), name: NSWindow.didChangeOcclusionStateNotification,
-            object: window)
-        }
-        refresh()
-      }
-      @objc func refresh() {
-        DispatchQueue.main.async { [weak self] in
-          guard let self else { return }
-          changed?(window?.occlusionState.contains(.visible) == true)
-        }
-      }
-    }
-    func makeNSView(context: Context) -> Observer {
-      let v = Observer()
-      v.changed = changed
-      return v
-    }
-    func updateNSView(_ view: Observer, context: Context) { view.changed = changed }
-  }
-#endif
 
 struct AdjustmentRow: View {
   let label: String
@@ -350,15 +239,28 @@ struct Editor: View {
   private func summary(_ a: Adjustment) -> String {
     let n = { (x: Float) in x.formatted(.number.precision(.fractionLength(0...3))) }
     if a.fixed { return "固定値 " + n(a.value) }
-    var parts = [
-      "感度 " + n(a.gain), "補正 " + n(a.offset), "範囲 " + n(a.lo) + "〜" + n(a.hi),
-      "反応 " + n(a.response),
-    ]
-    if a.dead != 0 { parts.append("遊び " + n(a.dead)) }
+    var parts = [channel?.eye == true ? "開きの感度 " + n(a.gain) : "感度 " + n(a.gain)]
+    if let c = channel {
+      if c.positive {
+        parts.append((c.eye ? "閉じたとみなす値 " : "開き始め ") + n(a.lo))
+        parts.append((c.eye ? "全開とみなす値 " : "最大入力 ") + n(a.hi))
+      } else {
+        parts.append("中央の遊び " + n(a.dead))
+      }
+      parts.append("顔の動きの基準位置 " + n(a.offset))
+      parts.append("追従の速さ " + n(a.response))
+      if a.both { parts.append("左右に同じ設定を使う") }
+    } else {
+      let source = Channel.all.first { $0.id == a.source }
+      let name = source.map { $0.group + "・" + $0.name }
+      parts.append("入力 " + (name ?? (a.source.isEmpty ? "モデル標準" : a.source == "ParamBreath" ? "呼吸" : a.source)))
+      parts.append("オフセット " + n(a.offset))
+      parts.append("滑らかさ " + n(1 - a.response))
+      parts.append("最小値 " + n(a.lo))
+      parts.append("最大値 " + n(a.hi))
+    }
     if a.invert { parts.append("反転") }
-    if a.both { parts.append("左右連動") }
-    if !a.source.isEmpty { parts.append("入力 " + a.source) }
-    return parts.joined(separator: " ・ ")
+    return parts.joined(separator: "・")
   }
   private func rebase() {
     let next = latest
@@ -382,7 +284,7 @@ struct Editor: View {
         studio.watch(token, nil)
         return
       }
-      if valid || before { studio.watch(token, before ? start : draft) }
+      studio.watch(token, before || !valid ? start : draft)
     #endif
   }
   var preview: some View {
@@ -394,7 +296,7 @@ struct Editor: View {
             Button(before ? "調整中に戻る" : "適用前と比較") {
               before.toggle()
               refresh(reveal: true)
-            }
+            }.disabled(value == original || !valid)
           }
         #else
           Monitor(key: key)
@@ -402,17 +304,18 @@ struct Editor: View {
               Button(before ? "調整中に戻る" : "適用前と比較") {
                 before.toggle()
                 refresh()
-              }.buttonStyle(.borderedProminent).controlSize(.small).padding(9)
+              }.disabled(value == original || !valid).buttonStyle(.borderedProminent).controlSize(.small).padding(9)
             }
         #endif
         Text(
-          before
+          before || !valid
             ? "適用前を表示中"
             : studio.parameters.contains(where: { $0.id == key })
-              ? "自分だけのプレビュー" : "このモデルに対応する項目はありません"
+              ? (value == original ? "適用済みの設定を表示中" : "プレビュー中（配信には未反映）")
+              : "このモデルに対応する項目はありません"
         ).font(.caption).foregroundStyle(.secondary)
       } else {
-        Label(stale ? "設定が更新されました。下書きは残っています" : "接続すると動きを確認できます", systemImage: "info.circle").font(
+        Label(stale ? "設定が更新されました。下書きは残っています。" : "MacとiPhoneを接続すると動きを確認できます。", systemImage: "info.circle").font(
           .callout
         ).padding()
       }
@@ -426,16 +329,16 @@ struct Editor: View {
           LabeledContent("最新", value: summary(latest))
           LabeledContent("下書き", value: summary(value == original ? latest : value))
           if otherModel {
-            Text("配信モデルが切り替わりました。元のモデルに戻すと再適用できます。")
+            Text("配信モデルが変わりました。下書きを残すにはこの画面を開いたまま、ペアリングした端末で元のモデルに戻してください。その後「最新の設定を基に下書きを更新」を押してください。")
           }
-          Button("最新の設定に下書きを重ねる") { rebase() }.disabled(otherModel)
+          Button("最新の設定を基に下書きを更新") { rebase() }.disabled(otherModel)
         }
       }
       if let c = channel {
         Section {
           if c.eye { Toggle("左右に同じ設定を使う", isOn: $value.both) }
           if start.params[start.model]?[key]?.fixed == true {
-            Label("Live2D 側の固定値が優先されます", systemImage: "lock.fill").foregroundStyle(.secondary)
+            Label("「Live2Dパラメータ」の固定値が優先されます。", systemImage: "lock.fill").foregroundStyle(.secondary)
           }
           AdjustmentRow(c.eye ? "開きの感度" : "感度", $value.gain, 0...3)
           if c.positive {
@@ -444,19 +347,19 @@ struct Editor: View {
           } else {
             AdjustmentRow("中央の遊び", $value.dead, 0...0.5)
           }
-          AdjustmentRow("中心の補正", $value.offset, -1...1)
+          AdjustmentRow("顔の動きの基準位置", $value.offset, -1...1)
           Toggle("反転", isOn: $value.invert)
           AdjustmentRow("追従の速さ", $value.response, 0.01...1)
         } header: {
-          Text(c.group + " ・ モデル共通")
+          Text(c.group + "・モデル共通")
         } footer: {
           if key == "ParamEyeBallX" || key == "ParamEyeBallY" {
-            Text("視線がずれるときは、正面を見たまま「正面を再設定」を押してください。瞳の動きが小さいときは感度を上げます。")
+            Text("視線がずれるときは、正面を見たまま「正面を再設定」を押してください。Macではプレビューにポインタを重ねると表示されます。iPhoneでは設定を閉じ、プレビュー下部の左から2番目にある顔のボタンを押してください。瞳の動きが小さいときは感度を上げます。")
           }
           if key == "ParamMouthOpenY" {
-            Text("口を閉じても開くときは「開き始め」を少し上げます。下を向いたときだけ開く場合は、iPhoneの「表情」→「個人校正」で「下を向いて口を閉じる」を収録してください。")
+            Text("口を閉じてもアバターの口が開くときは「開き始め」を少し上げます。下を向いたときだけ開く場合は、iPhoneの「表情」→「個人校正」で「下を向いて口を閉じる」を収録してください。")
           }
-          Text(key)
+          LabeledContent("パラメータID", value: key)
         }
       } else if let p = parameter {
         Section {
@@ -469,7 +372,7 @@ struct Editor: View {
           } else {
             Picker("入力", selection: $value.source) {
               Text("モデル標準").tag("")
-              ForEach(Channel.all) { c in Text(c.group + " ・ " + c.name).tag(c.id) }
+              ForEach(Channel.all) { c in Text(c.group + "・" + c.name).tag(c.id) }
               Text("呼吸").tag("ParamBreath")
             }
             Toggle("反転", isOn: $value.invert)
@@ -482,15 +385,27 @@ struct Editor: View {
             AdjustmentRow("最大値", $value.hi, p.low...p.high)
           }
         } header: {
-          Text(p.id + " ・ 初期値 " + p.base.formatted())
+          Text(p.id + "・初期値 " + p.base.formatted())
+        } footer: {
+          if !value.fixed { Text("「表情」でこのパラメータに入力を割り当てると、連動よりもその割り当てが優先されます。") }
         }
       }
-      Button("初期値を試す") { value = initial }
+      Button("この項目の調整を初期設定に戻す") { value = initial }
     }.formStyle(.grouped)
+  }
+  private var rangeError: String {
+    guard let channel else { return "最小値は最大値以下にしてください。" }
+    return channel.eye ? "「閉じたとみなす値」は「全開とみなす値」より小さくしてください。"
+      : "「開き始め」は「最大入力」より小さくしてください。"
   }
   var actions: some View {
     VStack {
-      if !valid { Text("入力範囲を確認してください").foregroundStyle(.red).font(.caption) }
+      if studio.pending {
+        Text("設定の反映を待っています。").font(.caption)
+      } else if value != original {
+        Label("この画面を離れると未適用の変更は失われます。", systemImage: "exclamationmark.triangle").font(.callout)
+      }
+      if !valid { Text(rangeError).foregroundStyle(.red).font(.caption) }
       Button {
         let next = draft
         submitted = next
@@ -498,15 +413,8 @@ struct Editor: View {
       } label: {
         Text("変更を適用").frame(maxWidth: .infinity)
       }.buttonStyle(.borderedProminent).controlSize(.large).disabled(
-        !valid || stale || studio.pending || !canEdit)
+        !valid || stale || studio.pending || value == original)
     }.padding(.horizontal).padding(.vertical, 12)
-  }
-  var canEdit: Bool {
-    #if os(macOS)
-      studio.connected
-    #else
-      true
-    #endif
   }
   var body: some View {
     Group {
@@ -562,7 +470,11 @@ struct Editor: View {
         submitted.params == new.params, submitted.model == new.model
       {
         dismiss()
+      } else if value == original && parameter != nil && new.model != start.model {
+        // The parameter belongs to the previous model.
+        dismiss()
       } else {
+        if value == original { rebase() }
         refresh()
       }
     }
@@ -590,8 +502,8 @@ struct FaceView: View {
                 Text(c.name)
                 Spacer()
                 let v = studio.selection.face[c.id] ?? c.initial
-                if v.both { Image(systemName: "link") }
-                Text(v.gain.formatted(.number.precision(.fractionLength(2))) + "×").foregroundStyle(
+                if v.both { Text("左右共通").font(.caption) }
+                Text("感度 " + v.gain.formatted(.number.precision(.fractionLength(2))) + "×").foregroundStyle(
                   .secondary
                 ).monospacedDigit()
               }.modifier(DetailRow())
@@ -614,7 +526,7 @@ struct ParameterList: View {
       Text("すべて").tag("")
       ForEach(groups, id: \.self) { Text($0).tag($0) }
     }.labelsHidden().pickerStyle(.menu)
-    let changed = Toggle("変更のみ", isOn: $modified).toggleStyle(.button)
+    let changed = Toggle("調整済みのみ", isOn: $modified).toggleStyle(.button)
     return ViewThatFits(in: .horizontal) {
       HStack {
         picker.fixedSize()
@@ -632,17 +544,41 @@ struct ParameterList: View {
   }
 
   var body: some View {
-    let params = studio.parameters
-    let groups = Array(Set(params.map(\.group))).sorted()
     let map = studio.selection.params[studio.selection.model] ?? [:]
+    let params = studio.parameters.filter {
+      (!modified || map[$0.id] != nil)
+        && (search.isEmpty || ($0.name + $0.id).localizedCaseInsensitiveContains(search))
+    }
+    let groups = Array(Set(studio.parameters.map(\.group))).sorted()
     VStack(spacing: 0) {
+      HStack(spacing: 8) {
+        Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+        TextField("名前・IDで検索", text: $search)
+          .textFieldStyle(.plain)
+          .autocorrectionDisabled()
+          #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .submitLabel(.search)
+          #endif
+        if !search.isEmpty {
+          Button("検索をクリア", systemImage: "xmark.circle.fill") { search = "" }
+            .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
+      .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+      .padding(.horizontal)
+      .padding(.top, 8)
       filters(groups)
       List {
+        if studio.parameters.isEmpty {
+          Text("モデルのパラメータをまだ取得できていません。")
+        } else if !params.contains(where: { group.isEmpty || $0.group == group }) {
+          Text("条件に合うパラメータがありません。検索語や絞り込みを変更してください。")
+        }
         ForEach(groups.filter { group.isEmpty || group == $0 }, id: \.self) { section in
-          let rows = params.filter {
-            $0.group == section && (!modified || map[$0.id] != nil)
-              && (search.isEmpty || ($0.name + $0.id).localizedCaseInsensitiveContains(search))
-          }
+          let rows = params.filter { $0.group == section }
           if !rows.isEmpty {
             Section(section) {
               ForEach(rows) { p in
@@ -656,10 +592,10 @@ struct ParameterList: View {
                         .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    if map[p.id] != nil {
-                      Image(systemName: "slider.horizontal.3").foregroundStyle(.blue)
+                    if let adjustment = map[p.id] {
+                      Text(adjustment.fixed ? "固定値 " + adjustment.value.formatted() : "連動（調整済み）").foregroundStyle(.blue)
                     } else {
-                      Text(p.base.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                      Text("連動（初期値 " + p.base.formatted() + "）").monospacedDigit().foregroundStyle(.secondary)
                     }
                   }.modifier(DetailRow())
                 }
@@ -669,11 +605,11 @@ struct ParameterList: View {
         }
         if !map.isEmpty {
           Section {
-            Button("このモデルの調整をリセット", role: .destructive) { confirm = true }.modifier(DetailRow())
+            Button("このモデルのLive2Dパラメータをリセット", role: .destructive) { confirm = true }.modifier(DetailRow())
           }
         }
-      }.searchable(text: $search, prompt: "名前・IDで検索")
-    }.confirmationDialog("このモデルの調整をリセットしますか？", isPresented: $confirm) {
+      }.scrollDismissesKeyboard(.interactively)
+    }.confirmationDialog("このモデルのLive2Dパラメータをリセットしますか？", isPresented: $confirm, titleVisibility: .visible) {
       Button("リセット", role: .destructive) {
         var p = studio.selection
         #if os(macOS)
@@ -689,34 +625,13 @@ struct ModelsView: View {
   @ObservedObject var studio = Studio.shared
   @State private var picking = false
   @State private var choice: ModelFile?
-  @AppStorage("syncModels") private var syncModels = true
-  @State private var manual: ModelFile?
-  /// The iPhone copy shown when the confirmation opened, in `Packet.replacing` terms.
-  @State private var seen: String?
-  #if os(iOS)
-    @State private var deleting: ModelFile?
-  #endif
-  private func confirm(_ model: ModelFile) {
-    seen = studio.peer.contains(model.id) ? studio.peerManifests[model.id] : ""
-    manual = model
-  }
+  @State private var deleting: ModelFile?
   var body: some View {
     List {
       if !studio.compatibility.isEmpty {
         Section { Label(studio.compatibility, systemImage: "exclamationmark.triangle") }
       }
       Section {
-        #if os(macOS)
-          Toggle("iPhoneに自動同期", isOn: $syncModels)
-            .onChange(of: syncModels) { _, enabled in
-              if enabled {
-                work.async {
-                  studio.failedModels.removeAll()
-                  studio.syncMissing()
-                }
-              }
-            }
-        #endif
         if let id = studio.syncID {
           ProgressView(value: studio.syncProgress) {
             Text(studio.models.first { $0.id == id }?.name ?? "モデルを受信中")
@@ -728,68 +643,43 @@ struct ModelsView: View {
       Section("モデルライブラリ") {
         ForEach(studio.models) { model in
           let match = studio.peer.contains(model.id)
-          #if os(iOS)
-            let canChoose = studio.canPreviewModel(model.id)
-            let missing = "Macにありません"
-          #else
-            let canChoose = match
-            let missing = "iPhoneにありません"
-          #endif
+          let canChoose = studio.canPreviewModel(model.id)
           let selected = studio.selection.model == model.id
           let mismatch =
             match && studio.peerManifests[model.id].map { $0 != model.manifest } == true
-          #if os(macOS)
-            let syncable = studio.connected && !model.bundled && studio.syncID == nil
-          #else
-            let syncable = false
-          #endif
-          // Tapping a missing model offers the transfer; a present one is selected.
-          let transferable = syncable && !match
-          Button {
-            if transferable { confirm(model) } else { choice = model }
-          } label: {
-            HStack {
-              Image(systemName: selected ? "checkmark.circle.fill" : "person.crop.square").font(
-                .title2
-              ).foregroundStyle(selected ? Color.accentColor : .secondary)
-              VStack(alignment: .leading, spacing: 4) {
-                Text(model.name)
-                Text(
-                  !studio.connected
-                    ? (model.bundled ? "内蔵モデル" : "この端末に保存済み")
-                    : mismatch
-                      ? "付属ファイルが異なります"
-                      : match
-                      ? (studio.peerManifests[model.id] == nil ? "モデルIDが一致" : "同期済み")
-                      : studio.syncID == model.id
-                        ? "同期中" : transferable ? "iPhoneに転送…" : missing
-                ).font(
-                  .caption
-                ).foregroundStyle(.secondary)
-              }
-              Spacer()
-              if selected { Text("使用中").font(.caption).foregroundStyle(.secondary) }
-            }.modifier(DetailRow())
-          }.disabled(!transferable && (selected || !canChoose || studio.pending))
-          #if os(iOS)
-            .swipeActions(allowsFullSwipe: false) {
-              if !model.bundled {
-                Button("削除", systemImage: "trash") { deleting = model }.tint(.red)
-                  .disabled(studio.syncID != nil || studio.importing || studio.pending)
-              }
-            }
-          #endif
-          if mismatch && syncable {
-            Button("iPhoneの付属ファイルを置き換える…", systemImage: "arrow.triangle.2.circlepath") {
-              confirm(model)
+          HStack {
+            Button {
+              choice = model
+            } label: {
+              HStack {
+                Image(systemName: selected ? "checkmark.circle.fill" : "person.crop.square").font(
+                  .title2
+                ).foregroundStyle(selected ? Color.accentColor : .secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(model.name)
+                  Text(
+                    !studio.connected
+                      ? (model.bundled ? "内蔵モデル" : "この端末に保存済み")
+                      : mismatch
+                        ? "付属ファイルが異なります。両端末のモデルを確認してください。"
+                        : match
+                          ? (studio.peerManifests[model.id] == nil ? "接続先に同じモデルがあります（付属ファイルは未確認）" : "同期済み")
+                          : studio.syncID == model.id
+                            ? "同期中" : "未同期"
+                  ).font(
+                    .caption
+                  ).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if selected { Text("配信モデル").font(.caption).foregroundStyle(.secondary) }
+              }.modifier(DetailRow())
+            }.buttonStyle(.plain).disabled(selected || !canChoose || studio.pending)
+            if !model.bundled {
+              Button("削除", systemImage: "trash", role: .destructive) { deleting = model }
+                .buttonStyle(.borderless).labelStyle(.iconOnly)
+                .disabled(studio.syncID != nil || studio.importing || studio.pending)
             }
           }
-          #if os(iOS)
-            if mismatch && !model.bundled {
-              Text("自動では置き換えません。Macの内容にそろえるには、Macの「モデル」画面で操作してください。")
-                .font(.caption).foregroundStyle(.secondary)
-            }
-          #endif
           if !model.actionIssues.isEmpty {
             DisclosureGroup("表情・モーションの注意（\(model.actionIssues.count)件）") {
               ForEach(model.actionIssues, id: \.self) { Text($0).font(.caption) }
@@ -801,56 +691,26 @@ struct ModelsView: View {
         Button("モデルを追加", systemImage: "plus") { picking = true }.disabled(studio.importing)
         if studio.importing { ProgressView() }
       } footer: {
-        #if os(iOS)
-          Text("追加したモデルは、一覧で左にスワイプすると削除できます。Macのモデルは残ります。")
-        #else
-          Text("MacのモデルをiPhoneに転送します。付属ファイルが異なる場合は、内容を確認してから置き換えてください。")
-        #endif
-      }
-    }.confirmationDialog(
-      seen != "" ? "iPhoneの付属ファイルを置き換えますか？" : "iPhoneに転送しますか？",
-      isPresented: Binding(get: { manual != nil }, set: { if !$0 { manual = nil } }),
-      presenting: manual
-    ) { model in
-      let replacing = seen != ""
-      let confirmed = seen
-      Button(
-        model.name + (replacing ? " を置き換える" : " を転送"), role: replacing ? .destructive : nil
-      ) { work.async { studio.syncMissing(model.id, confirmed: confirmed) } }
-    } message: { _ in
-      if seen != "" {
-        Text("iPhoneの付属ファイル（表情・モーションなど）をMacの内容に置き換えます。iPhoneだけにある付属ファイルは削除されます。")
+        Text("モデルのフォルダまたはZIPファイルを選んでください。追加・変更・削除はペアリングした端末と自動同期します。接続していない間の変更は次の接続時に反映されます。")
       }
     }.fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .zip]) { result in
       do { studio.install(try result.get()) } catch { studio.issue = error.localizedDescription }
-    }.confirmationDialog(
-      "配信モデルを切り替えますか？",
-      isPresented: Binding(get: { choice != nil }, set: { if !$0 { choice = nil } }),
-      presenting: choice
-    ) { m in
-      Button(m.name + " を使用") {
-        var p = studio.selection
-        p.model = m.id
-        studio.apply(p)
+    }.modifier(ModelChoiceDialog(choice: $choice))
+    .alert(
+      "モデルを削除しますか？",
+      isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+      presenting: deleting
+    ) { model in
+      Button(model.name + " を削除", role: .destructive) {
+        studio.deleteModel(model.id, manifest: model.manifest)
       }
+      Button("キャンセル", role: .cancel) {}
+    } message: { model in
+      Text(
+        (studio.selection.model == model.id ? "内蔵モデルのArch-chanに切り替えます。" : "")
+          + "ペアリングした端末からも削除します。"
+      )
     }
-    #if os(iOS)
-      .alert(
-        "モデルを削除しますか？",
-        isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-        presenting: deleting
-      ) { model in
-        Button(model.name + " を削除", role: .destructive) {
-          studio.deleteModel(model.id, manifest: model.manifest)
-        }
-        Button("キャンセル", role: .cancel) {}
-      } message: { model in
-        Text(
-          (studio.selection.model == model.id ? "内蔵モデルのArch-chanに切り替えます。" : "")
-            + "このiPhoneからのみ削除します。Macで自動同期がオンの場合は、再び転送されることがあります。"
-        )
-      }
-    #endif
   }
 }
 struct CommonPage: View {
@@ -908,5 +768,5 @@ struct StudioAlert: ViewModifier {
   }
 }
 extension Mode {
-  var label: String { (phone ? "iPhone描画" : "Mac描画") + " · " + (usb ? "USB" : "ワイヤレス") }
+  var label: String { (phone ? "iPhone描画" : "Mac描画") + "・" + (usb ? "USB" : "ワイヤレス") }
 }

@@ -23,11 +23,12 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_puricamera._tcp</string>
+		<string>_puriwin._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>顔の動きを端末内で解析し、アバターに反映します。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>ペアリングしたMacに表情またはアバター映像を送ります。</string>
+	<string>登録したMacに表情またはアバター映像を、Windowsにアバター映像を送ります。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>音声連動を有効にしたときに声から口の動きを推定します。音声自体は保存・送信しません。</string>
 	<key>NSMotionUsageDescription</key>

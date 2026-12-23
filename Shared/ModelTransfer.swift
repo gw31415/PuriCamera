@@ -4,12 +4,13 @@ import ZIPFoundation
 final class ModelTransfer {
   let id: UUID
   let hash: String
-  /// Attached-file manifest of the content on the wire. The Mac sets it to what it sends, iOS to
-  /// what the Mac advertised before the offer. Nil when the remote announced none, as v0.1 does.
+  /// Attached-file manifest advertised by the sender.
   var expected: String?
-  /// Mac: the iPhone copy this offer was made against, as sent in `Packet.replacing`.
+  var receiving = false
+  var revision: UInt64?
+  /// The remote copy this offer was made against, as sent in `Packet.replacing`.
   var replacing: String?
-  /// iOS: manifest of the local copy when the offer was accepted. Nil when the model was missing.
+  /// Receiver: manifest of the local copy when the offer was accepted. Nil when the model was missing.
   var previous: String?
   let url = FileManager.default.temporaryDirectory.appendingPathComponent(
     UUID().uuidString + ".zip")
@@ -60,22 +61,23 @@ extension Studio {
     syncMissing()
   }
 
-  /// A model can be transferred when the remote lacks it, or when both sides announced attached-file
-  /// manifests and they differ. Only the former happens automatically: either side may hold its own
-  /// attached files, so replacing them needs an explicit request. Bundled models exist on every device and are never transferred.
+  /// Bundled models exist on every device and are never transferred.
   static func needsTransfer(_ f: ModelFile, remote: [String], manifests: [String: String]) -> Bool {
     guard !f.bundled else { return false }
     if !remote.contains(f.id) { return true }
     return manifests[f.id].map { $0 != f.manifest } ?? false
   }
   func pendingModel(_ requested: String? = nil) -> ModelFile? {
-    guard send != nil, catalogReady, transfer == nil,
-      requested != nil || UserDefaults.standard.object(forKey: "syncModels") as? Bool != false
-    else { return nil }
-    return files.first { f in
-      Studio.needsTransfer(f, remote: remoteIDs, manifests: remoteManifests)
-        && (requested.map { $0 == f.id }
-          ?? (!remoteIDs.contains(f.id) && !failedModels.contains(f.id)))
+    guard send != nil, catalogReady, transfer == nil else { return nil }
+    return files.first { file in
+      guard Studio.needsTransfer(file, remote: remoteIDs, manifests: remoteManifests) else {
+        return false
+      }
+      if let requested { return file.id == requested }
+      guard !failedModels.contains(file.id) else { return false }
+      guard let sync = remoteCatalog?.sync else { return !remoteIDs.contains(file.id) }
+      return (versions[file.id] ?? 0) > (sync.versions[file.id] ?? 0)
+        || (!remoteIDs.contains(file.id) && !sync.deleted.contains(file.id))
     }
   }
   /// The remote copy in `Packet.replacing` terms: empty when missing, nil when it has no manifest.
@@ -83,41 +85,55 @@ extension Studio {
     remoteIDs.contains(id) ? remoteManifests[id] : ""
   }
   /// `confirmed` is the remote copy the user saw when confirming a manual request.
-  func syncMissing(_ requested: String? = nil, confirmed: String? = nil) {
-    #if os(macOS)
-      if let requested, let confirmed, remoteCopy(requested) != confirmed {
-        report("iPhoneのモデルが変更されました。内容を確認して、もう一度操作してください")
-        return
+  func syncMissing(_ requested: String? = nil, confirmed: String? = nil, requestID: UUID? = nil) {
+    // The Mac schedules both directions, keeping one archive in flight at a time.
+    guard schedulesModels || (requestID != nil && remoteCatalog?.sync != nil) else { return }
+    if let requested, let confirmed, remoteCopy(requested) != confirmed {
+      report("相手側のモデルが変更されました。内容を確認して、もう一度操作してください")
+      return
+    }
+    guard let file = pendingModel(requested) else {
+      if schedulesModels, transfer == nil, requested == nil, let sync = remoteCatalog?.sync,
+        let id = remoteIDs.first(where: {
+          !failedModels.contains($0) && receives($0)
+            && (sync.versions[$0] ?? 0) > (versions[$0] ?? 0)
+        })
+      {
+        let t = ModelTransfer(id)
+        t.receiving = true
+        transfer = t
+        progress(t)
+        send?(Packet(kind: "modelPull", id: t.id, hash: id))
       }
-      guard let file = pendingModel(requested) else { return }
-      let t = ModelTransfer(file.id)
-      t.expected = file.manifest
-      t.replacing = remoteCopy(file.id)
-      transfer = t
-      progress(t)
-      DispatchQueue.global(qos: .utility).async {
-        // The library can change after install; only freshly verified references are sent.
-        let result = Result { () throws -> FileHandle in
-          try file.archive(to: t.url)
-          return try FileHandle(forReadingFrom: t.url)
-        }
-        work.async {
-          guard self.transfer === t else { return }
-          do {
-            let stream = try result.get()
-            t.total = try stream.seekToEnd()
-            try stream.seek(toOffset: 0)
-            t.stream = stream
-            self.send?(
-              Packet(
-                kind: "modelStart", id: t.id, hash: t.hash, seq: t.total, replacing: t.replacing))
-          } catch { self.failedTransfer(t, error.localizedDescription) }
-        }
+      return
+    }
+    let t = ModelTransfer(file.id, id: requestID ?? UUID())
+    t.expected = file.manifest
+    t.replacing = remoteCopy(file.id)
+    transfer = t
+    progress(t)
+    DispatchQueue.global(qos: .utility).async {
+      // The library can change after install; only freshly verified references are sent.
+      let result = Result { () throws -> FileHandle in
+        try file.archive(to: t.url)
+        return try FileHandle(forReadingFrom: t.url)
       }
-    #endif
+      work.async {
+        guard self.transfer === t else { return }
+        do {
+          let stream = try result.get()
+          t.total = try stream.seekToEnd()
+          try stream.seek(toOffset: 0)
+          t.stream = stream
+          self.send?(
+            Packet(
+              kind: "modelStart", id: t.id, hash: t.hash, seq: t.total, replacing: t.replacing))
+        } catch { self.failedTransfer(t, error.localizedDescription) }
+      }
+    }
   }
 
-  /// Mac: the offer still matches both catalogs. A file replaced here, or a remote catalog that
+  /// The offer still matches both catalogs. A file replaced here, or a remote catalog that
   /// changed since the offer, makes the rest of the stream meaningless.
   func offerIsCurrent(_ t: ModelTransfer) -> Bool {
     guard let file = files.first(where: { $0.id == t.hash }), file.manifest == t.expected
@@ -127,7 +143,7 @@ extension Studio {
     guard remoteCopy(t.hash) == t.replacing else { return false }
     return Studio.needsTransfer(file, remote: remoteIDs, manifests: remoteManifests)
   }
-  /// Mac: sends one chunk in sequence and re-arms the timeout.
+  /// Sender: sends one chunk in sequence and re-arms the timeout.
   func sendChunk(_ p: Packet, _ t: ModelTransfer) throws {
     guard p.kind == "modelNext", p.seq == t.offset, let stream = t.stream,
       let data = try stream.read(upToCount: 65536), !data.isEmpty
@@ -136,7 +152,7 @@ extension Studio {
     t.offset += UInt64(data.count)
     progress(t)
   }
-  /// Mac: the receiver confirmed the transfer. Both catalogs are compared once more, so a
+  /// Sender: the receiver confirmed the transfer. Both catalogs are compared once more, so a
   /// receiver that ended up with other attached files is reported instead of retried forever.
   func finishOffer(_ t: ModelTransfer) {
     guard remoteIDs.contains(t.hash) else {
@@ -145,15 +161,16 @@ extension Studio {
     }
     let local = files.first(where: { $0.id == t.hash })?.manifest
     if let remote = remoteManifests[t.hash], remote != local, remote != t.expected {
-      failedTransfer(t, "iPhoneのモデルが一致しませんでした")
+      failedTransfer(t, "相手側のモデルが一致しませんでした")
       return
     }
     resetTransfer()
+    if let sync = remoteCatalog?.sync { reconcileLibrary(sync) }
     syncMissing()
   }
 
-  /// iOS: takes an offer for a missing model, or for one whose attached files differ from the
-  /// manifest the Mac advertised. Anything else, including an offer made against another local
+  /// Receiver: takes an offer for a missing model, or for one whose attached files differ from the
+  /// manifest the sender advertised. Anything else, including an offer made against another local
   /// copy, is stale and refused without touching the library.
   func acceptOffer(_ p: Packet) {
     let local = files.first(where: { $0.id == p.hash })?.manifest
@@ -166,6 +183,8 @@ extension Studio {
       return
     }
     let t = ModelTransfer(p.hash, id: p.id)
+    t.receiving = true
+    t.revision = remoteCatalog?.sync?.versions[p.hash]
     t.expected = remoteManifests[p.hash]
     t.previous = local
     transfer = t
@@ -181,7 +200,7 @@ extension Studio {
     guard let local = files.first(where: { $0.id == hash }) else { return true }
     return !local.bundled && remoteManifests[hash].map { $0 != local.manifest } ?? false
   }
-  /// iOS: appends one chunk in sequence and verifies the archive when the last one has arrived.
+  /// Receiver: appends one chunk in sequence and verifies the archive when the last one has arrived.
   func receiveChunk(_ p: Packet, _ t: ModelTransfer) throws {
     guard p.kind == "modelData", p.seq == t.offset, let stream = t.stream,
       let data = p.image, (1...65536).contains(data.count),
@@ -201,7 +220,7 @@ extension Studio {
       work.async { self.completeReceipt(t, result) }
     }
   }
-  /// iOS: a verified model meets the catalogs of the moment before it is adopted. A transfer
+  /// Receiver: a verified model meets the catalogs of the moment before it is adopted. A transfer
   /// that was reset, a remote that moved on, a local copy changed meanwhile or a different manifest
   /// leaves the library as it was.
   func completeReceipt(_ t: ModelTransfer, _ result: Result<ModelFile, Error>) {
@@ -217,17 +236,28 @@ extension Studio {
       return
     }
     do {
-      guard remoteIDs.contains(t.hash), (remoteManifests[t.hash] ?? t.expected).map({ $0 == f.manifest }) ?? true
+      guard remoteIDs.contains(t.hash),
+        (remoteManifests[t.hash] ?? t.expected).map({ $0 == f.manifest }) ?? true
       else { throw Failure("受信したモデルが一致しません") }
       let local = files.first(where: { $0.id == t.hash })?.manifest
       guard local == t.previous || local == f.manifest else {
-        throw Failure("受信中にiPhoneのモデルが変更されたため、置き換えませんでした")
+        throw Failure("受信中にこの端末のモデルが変更されたため、置き換えませんでした")
       }
+      guard remoteCatalog?.sync?.versions[t.hash] == t.revision,
+        t.revision.map({ $0 > (versions[t.hash] ?? 0) }) ?? true
+      else { throw Failure("同期中にモデルが変更されました") }
       try registerModel(f)
+      if let revision = t.revision {
+        versions[t.hash] = revision
+        versions["removed." + t.hash] = nil
+        persistVersions()
+      }
       resetTransfer()
+      if let sync = remoteCatalog?.sync { reconcileLibrary(sync) }
       publish()
       announce()
       send?(Packet(kind: "modelDone", id: t.id))
+      syncMissing()
     } catch {
       try? FileManager.default.removeItem(at: f.meta.deletingLastPathComponent())
       failedTransfer(t, error.localizedDescription)
@@ -235,12 +265,24 @@ extension Studio {
   }
 
   func receiveTransfer(_ p: Packet) {
-    #if os(iOS)
-      if p.kind == "modelStart" {
-        acceptOffer(p)
+    if p.kind == "modelPull", !schedulesModels, let sync = remoteCatalog?.sync {
+      guard pendingModel(p.hash) != nil,
+        (versions[p.hash] ?? 0) > (sync.versions[p.hash] ?? 0)
+      else {
+        send?(Packet(kind: "modelError", id: p.id))
         return
       }
-    #endif
+      syncMissing(p.hash, requestID: p.id)
+      return
+    }
+    if p.kind == "modelStart" {
+      if schedulesModels {
+        guard let t = transfer, t.receiving, t.id == p.id, t.hash == p.hash else { return }
+        resetTransfer()
+      }
+      acceptOffer(p)
+      return
+    }
     guard let t = transfer, t.id == p.id else { return }
     if p.kind == "modelError" {
       #if os(macOS)
@@ -258,22 +300,23 @@ extension Studio {
       return
     }
     do {
-      #if os(macOS)
-        if p.kind == "modelDone" {
-          finishOffer(t)
-          return
-        }
-        if p.kind == "modelNext", !offerIsCurrent(t) {
-          // The receiver is waiting for data; end its side too so the next offer is not refused.
-          send?(Packet(kind: "modelError", id: t.id))
-          resetTransfer()
-          syncMissing()
-          return
-        }
-        try sendChunk(p, t)
-      #else
+      if t.receiving {
         try receiveChunk(p, t)
-      #endif
+        return
+      }
+      if p.kind == "modelDone" {
+        finishOffer(t)
+        return
+      }
+      if p.kind == "modelNext", !offerIsCurrent(t) {
+        // The receiver is waiting for data; end its side too so the next offer is not refused.
+        send?(Packet(kind: "modelError", id: t.id))
+        resetTransfer()
+        syncMissing()
+        return
+      }
+      try sendChunk(p, t)
+
     } catch { failedTransfer(t, error.localizedDescription) }
   }
 

@@ -10,6 +10,18 @@ func expect(_ condition: Bool, _ message: String, line: UInt = #line) {
   }
 }
 do {
+  var use = MacCameraUse()
+  expect(!use.started(preview: false, camera: false), "idle connection preserves playback")
+  expect(use.started(preview: true, camera: false), "Mac preview starts")
+  expect(!use.started(preview: true, camera: false), "manual resume during preview")
+  expect(use.started(preview: true, camera: true), "camera starts alongside preview")
+  expect(!use.started(preview: true, camera: true), "manual resume with both active")
+  expect(!use.started(preview: false, camera: true), "closing preview preserves playback")
+  expect(use.started(preview: true, camera: true), "preview restarts during camera use")
+  expect(!use.started(preview: false, camera: false), "disconnect preserves playback")
+  expect(use.started(preview: false, camera: true), "camera starts alone")
+}
+do {
   func axis(_ x: Float, _ y: Float) -> SIMD4<Float> {
     let h = x * Float.pi / 180, v = y * Float.pi / 180
     return SIMD4(sin(h) * cos(v), sin(v), cos(h) * cos(v), 0)

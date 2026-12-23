@@ -181,6 +181,20 @@ final class VoiceProfileStore {
     return storage.save(data)
   }
 
+  func identifier(_ input: String) -> String? { key(input) }
+  func snapshot() -> [String: Data] {
+    (read() ?? [:]).compactMapValues { try? JSONEncoder().encode($0) }
+  }
+  func merge(_ updates: [String: Data], removing: Set<String>) -> Bool {
+    guard var profiles = read() else { return false }
+    for (id, data) in updates {
+      guard let entry = try? JSONDecoder().decode(Entry.self, from: data), entry.valid else { return false }
+      profiles[id] = entry
+    }
+    for id in removing { profiles[id] = nil }
+    return write(profiles)
+  }
+
   func profile(for input: String) -> VoiceProfile? {
     guard let id = key(input) else { return nil }
     return read()?[id]?.current
