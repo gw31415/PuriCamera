@@ -214,7 +214,7 @@ struct Discovery {
             wstring name = job->name.substr(0, job->name.find(L'.'));
             bool pair = name.starts_with(L"PuriPair-");
             if ((!pair && !name.starts_with(L"PuriPhone-")) ||
-                instance->wPort != (pair ? 49723 : 49722))
+                (pair ? instance->wPort != 49724 : instance->wPort < 20000 || instance->wPort >= 48000))
                 return;
             string proof;
             for (DWORD i = 0; i < instance->dwPropertyCount; i++) {
@@ -290,15 +290,20 @@ struct Discovery {
     }
     vector<Endpoint> choices(int mode, bool pairing, const Bytes &key) {
         lock_guard guard(lock);
+        int destination = 49724;
+        if (!pairing) {
+            auto tag = mac(key, "PuriCamera.port.v1");
+            destination = 20000 + ((int(tag[0]) << 8) | tag[1]) % 28000;
+        }
         vector<Endpoint> out;
         if (mode != 2)
             for (auto e : usb) {
-                e.port = pairing ? 49723 : 49722;
+                e.port = destination;
                 out.push_back(e);
             }
         if (mode != 1)
             for (auto &[_, r] : records) {
-                if (r.ep.port != (pairing ? 49723 : 49722) || r.expiry < Clock::now())
+                if (r.ep.port != destination || r.expiry < Clock::now())
                     continue;
                 if (!pairing && encode(mac(mac(key, "PuriCamera.discovery.v1"), r.nonce)) != r.proof)
                     continue;

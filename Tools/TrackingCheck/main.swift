@@ -86,6 +86,24 @@ do {
   expect(camera.center.position == SIMD3<Float>.zero, "completed center survives retry")
   expect(camera.center.sample(turned, moved, manual: true) && camera.center.position == moved,
          "manual center commits only new samples")
+  _ = camera.reset()
+  _ = update(&camera, true)
+  for _ in 0..<40 { _ = camera.center.sample(front, .zero, manual: false) }
+  expect(camera.center.position == moved && abs((camera.center.orientation?.angle ?? 0) - 1) < 0.001,
+         "reconnection cannot replace the manual center")
+}
+
+do {
+  var handoff = TrackingHandoff()
+  expect(handoff.deferStop(wanted: false, foreground: true, running: true), "bridge subscription gap")
+  let first = handoff.pending
+  _ = handoff.deferStop(wanted: false, foreground: true, running: true)
+  expect(first != nil && first == handoff.pending, "duplicate notifications cannot extend timeout")
+  expect(!handoff.deferStop(wanted: true, foreground: true, running: true) && handoff.pending == nil, "resume cancels stop")
+  _ = handoff.deferStop(wanted: false, foreground: true, running: true)
+  expect(handoff.pending != first, "old timeout cannot stop another handoff")
+  expect(!handoff.deferStop(wanted: false, foreground: false, running: true), "background stops immediately")
+  expect(!handoff.deferStop(wanted: false, foreground: true, running: false), "never start for a gap")
 }
 
 // Demand: the standalone preview needs no listener, pairing or call.
@@ -293,4 +311,121 @@ expect(clock.align(11, now: 101.5) == 101, "lag kept after a short gap")
 clock = CaptureClock()
 expect(clock.align(200, now: 200.01) == 200, "new session forgets lag")
 
+do {
+  var center = FaceCenter()
+  let forward = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+  let right = simd_quatf(angle: 1, axis: SIMD3<Float>(0, 1, 0))
+  for _ in 0..<30 { _ = center.sample(forward, .zero, manual: false) }
+  let transition = CenterTransition(origin: CenterTransition.Reference(center), start: 1)
+  center.beginManual()
+  for _ in 0..<30 {
+    _ = center.sample(right, SIMD3(1, 0, 0), manual: true, eyeAngles: SIMD2(10, 0))
+  }
+  let middle = transition.reference(center, at: 1.275)!
+  expect(abs(middle.rotation.angle - 0.5) < 0.001 && abs(middle.position.x - 0.5) < 0.001 &&
+    abs(middle.gaze.x - 5) < 0.001, "center, position and gaze blend together")
+  expect(transition.reference(center, at: 2)!.position.x == 1, "transition ends at the new center")
+  expect(CenterTransition().reference(center, at: 1)!.position.x == 1, "disabled recenter is immediate")
+}
+for axis in 0...1 {
+  for sign: Float in [-1, 1] {
+    var presence = FacePresence()
+    for i in 0...8 {
+      var point = SIMD2<Float>(repeating: 0.5)
+      point[axis] += sign * Float(i) * 0.045
+      presence.observe(point, at: Double(i) / 30)
+    }
+    for i in 9...16 { presence.observe(nil, at: Double(i) / 30) }
+    expect(!presence.exited, "brief obstruction at edge")
+    for i in 17...35 {
+      presence.observe(nil, at: Double(i) / 30)
+      _ = presence.visibility(at: Double(i) / 30, enabled: true)
+    }
+    expect(presence.exited && presence.visibility(at: 1.2, enabled: true) == 0, "exit on each edge")
+    presence.observe(.zero, at: 1.21)
+    presence.observe(nil, at: 1.26)
+    expect(presence.exited, "one frame does not resurrect model")
+    presence.interrupt()
+    expect(presence.exited && presence.visibility(at: 1.26, enabled: true) == 0, "camera interruption keeps exit")
+    var intermittent = presence
+    for i in 1...12 {
+      intermittent.observe(i % 4 == 0 ? nil : SIMD2(repeating: 0.5), at: 1.26 + Double(i) / 30)
+    }
+    expect(!intermittent.exited, "short intermittent misses do not prevent return")
+    var disabled = presence
+    for i in 1...12 { _ = disabled.visibility(at: 1.26 + Double(i) / 30, enabled: false) }
+    expect(disabled.visibility(at: 1.7, enabled: false) == 1, "disable exit while absent")
+    for i in 1...18 {
+      let t = 1.26 + Double(i) / 30
+      presence.observe(SIMD2(repeating: 0.5), at: t)
+      _ = presence.visibility(at: t, enabled: true)
+    }
+    expect(!presence.exited && presence.visibility(at: 1.9, enabled: true) == 1, "stable return")
+  }
+}
+for points: [Float] in [[0.55, 0.74, 0.85, 0.86, 0.86, 0.86, 0.86], [0.5, 0.5, 0.51, 0.49], [0.88, 0.88, 0.88, 0.89],
+  [0.98, 0.93, 0.88, 0.83], [0.5, 0.5, 0.5, 0.93]] {
+  var presence = FacePresence()
+  for (i, x) in points.enumerated() { presence.observe(SIMD2(x, 0.5), at: Double(i) / 20) }
+  for i in points.count...20 { presence.observe(nil, at: Double(i) / 20) }
+  expect(!presence.exited, "center obstruction, stationary edge, inward motion and outlier")
+}
+
+do {
+  var presence = FacePresence()
+  for i in 0...8 {
+    presence.observe(SIMD2(0.5 + Float(i) * 0.045, 0.5), at: Double(i) / 30)
+  }
+  presence.deviceMoved(at: 0.28)
+  for i in 9...40 { presence.observe(nil, at: Double(i) / 30) }
+  expect(!presence.exited, "turning the phone is not an exit")
+}
+
+do {
+  var presence = FacePresence()
+  for i in 0...90 { presence.observe(SIMD2(0.5 + Float(i) / 210, 0.5), at: Double(i) / 30) }
+  for i in 91...110 { presence.observe(nil, at: Double(i) / 30) }
+  expect(presence.exited, "slow outward drift near edge")
+}
+do {
+  expect(MouthCover.foreground([0.2, 0.1]) == nil, "sparse depth is unknown")
+  expect(MouthCover.foreground([0, 0, 0, 0, 0.13, 0.2]) == false, "isolated foreground does not trigger")
+  expect(MouthCover.foreground([0.08, 0.15, 0.13, 0.14, 0.015, 0.01]) == true, "broad lower face occlusion")
+  var cover = MouthCover()
+  var clean: [String: Float] = ["ParamMouthForm": 0.7, "arkit.jawOpen": 0.1, "ParamAngleX": 5]
+  cover.update(false, at: 0, face: &clean)
+  let bad: [String: Float] = ["ParamMouthForm": -0.3, "arkit.jawOpen": 0.9, "ParamAngleX": 15]
+  var live = bad
+  cover.update(true, at: 0.1, face: &live)
+  expect(cover.amount == 0 && live["arkit.jawOpen"] == 0.1, "first candidate blocks a spurious jaw spike")
+  cover.update(true, at: 0.14, face: &live)
+  expect(cover.amount > 0 && cover.amount < 0.5, "smooth entry instead of snapping shut")
+  cover.update(true, at: 0.24, face: &live)
+  expect(cover.strength(at: 1) == 0, "absent depth and face cannot permanently suppress speech")
+  expect(cover.amount == 1 && live["arkit.jawOpen"] == 0 && live["ParamMouthForm"] == 0.7 &&
+    live["ParamAngleX"] == 15, "cup protects the smile and leaves head motion live")
+  live = bad
+  cover.update(nil, at: 0.32, face: &live)
+  expect(cover.amount == 1, "depth gaps do not expose the cup")
+  live = bad
+  cover.update(false, at: 0.59, face: &live)
+  expect(abs(cover.amount - 0.5) < 0.01, "mouth follows gradually after cup leaves")
+  live = bad
+  cover.update(false, at: 0.8, face: &live)
+  expect(cover.amount == 0 && live == bad, "normal tracking recovered")
+}
+
+for hz in [30,60] {
+  var cadence = CaptureCadence()
+  var count = 0
+  for i in 0..<(hz*10) {
+    let t = Double(i)/Double(hz)
+    if cadence.accept(t,at:t + Double(i%3)*0.002) { count += 1 }
+  }
+  expect(count == 300, "AR callback cadence at \(hz) Hz")
+  expect(!cadence.accept(10,at:9.97), "coalesce burst")
+  expect(cadence.accept(nil,at:10.03), "timer takes over after interruption")
+  expect(!cadence.accept(10.04,at:10.04), "no duplicate on recovery")
+  expect(cadence.accept(10.07,at:10.07), "capture resumes")
+}
 print("Tracking check passed: \(checks) assertions")

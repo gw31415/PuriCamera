@@ -47,13 +47,6 @@ struct StreamingHint: View {
   }
 }
 
-struct BackgroundHint: View {
-  var body: some View {
-    Text("画像の中央を16:9に切り抜きます。背景画像を変更または削除すると、ペアリングした端末にも反映されます。")
-      .font(.caption).foregroundStyle(.secondary)
-  }
-}
-
 struct RoutePicker: View {
   @Binding var route: Route
   @Binding var phone: Bool?
@@ -78,6 +71,23 @@ struct RoutePicker: View {
       .font(.caption).foregroundStyle(.secondary)
   }
 }
+struct PreviewPicture: View {
+  let frame: PreviewEngine.Frame
+  var key: String?
+  var body: some View {
+    Image(decorative: frame.image, scale: 1).resizable().scaledToFit()
+      .overlay(alignment: .bottomTrailing) {
+        if let key, let index = frame.ids[key] {
+          let v = frame.values[index]
+          Text(v.formatted(.number.precision(.fractionLength(2)))).monospacedDigit().font(
+            .caption.bold()
+          ).padding(7).background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
+            .padding(8)
+        }
+      }
+  }
+}
+
 struct Monitor: View {
   @ObservedObject var display = Studio.shared.preview
   var key: String?
@@ -86,18 +96,10 @@ struct Monitor: View {
     Color(red: 0.12, green: 0.18, blue: 0.26)
       .aspectRatio(16 / 9, contentMode: .fit)
       .overlay {
-        if let frame = display.image {
-          Image(decorative: frame, scale: 1).resizable().scaledToFit()
+        if let frame = display.frame {
+          PreviewPicture(frame: frame, key: key)
         } else {
           ProgressView().tint(.white)
-        }
-      }
-      .overlay(alignment: .bottomTrailing) {
-        if let key, let v = display.value[key] {
-          Text(v.formatted(.number.precision(.fractionLength(2)))).monospacedDigit().font(
-            .caption.bold()
-          ).padding(7).background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
-            .padding(8)
         }
       }
       #if os(iOS)
@@ -490,8 +492,33 @@ private struct DetailRow: ViewModifier {
 
 struct FaceView: View {
   @ObservedObject var studio = Studio.shared
+  private func option(_ key: WritableKeyPath<TrackingOptions, Bool>) -> Binding<Bool> {
+    Binding {
+      (studio.selection.tracking ?? TrackingOptions())[keyPath: key]
+    } set: { enabled in
+      var profile = studio.selection
+      var options = profile.tracking ?? TrackingOptions()
+      options[keyPath: key] = enabled
+      profile.tracking = options
+      studio.apply(profile)
+    }
+  }
   var body: some View {
     List {
+      Section("正面の再設定") {
+        Toggle("新しい正面へ滑らかに戻す", isOn: option(\.smoothCenter))
+      }.disabled(studio.pending)
+      Section {
+        Toggle("飲み物などで口元が隠れたら口の動きを抑える", isOn: option(\.protectMouth))
+        Toggle("一時的な遮りでは表情と姿勢を保つ", isOn: option(\.holdOcclusion))
+        Toggle("長く見失ったらゆっくり自然な姿勢へ戻す", isOn: option(\.relax))
+        Toggle("画面外への移動・iPhone未接続時にモデルを消す", isOn: option(\.fadeExit))
+        Toggle("再認識したら滑らかに追従を再開", isOn: option(\.smoothReturn))
+      } header: {
+        Text("顔を見失ったとき")
+      } footer: {
+        Text("画面の端へ移動して顔を見失ったときは、背景を残してモデルをフェードアウトします。Mac版の起動中は、iPhoneが未接続の間もプレビューと仮想カメラに背景だけを表示します。")
+      }.disabled(studio.pending)
       ForEach(["目の開き", "視線", "口", "眉", "顔の向き", "体の追従"], id: \.self) { group in
         Section(group) {
           ForEach(Channel.all.filter { $0.group == group }) { c in
@@ -708,7 +735,7 @@ struct ModelsView: View {
     } message: { model in
       Text(
         (studio.selection.model == model.id ? "内蔵モデルのArch-chanに切り替えます。" : "")
-          + "ペアリングした端末からも削除します。"
+          + "このモデルの背景一覧も削除し、ペアリングした端末に反映します。ほかのモデルの背景は残ります。"
       )
     }
   }
@@ -769,4 +796,24 @@ struct StudioAlert: ViewModifier {
 }
 extension Mode {
   var label: String { (phone ? "iPhone描画" : "PC描画") + "・" + (usb ? "USB" : "ワイヤレス") }
+}
+
+struct VideoControls: View {
+  @Binding var options: VideoOptions
+  var body: some View {
+    Group {
+      Picker("動作品質", selection:$options.quality) {
+        Text("自動").tag(0)
+        Text("低遅延優先").tag(1)
+        Text("画質優先").tag(2)
+        Text("省電力優先").tag(3)
+      }
+      DisclosureGroup("iPhone描画の詳細設定") {
+        Toggle("両端で対応する場合はHEVCを使用",isOn:$options.hevc)
+        Toggle("全フレームをキーフレームにする",isOn:$options.intra)
+        Text("通常は最大15フレーム間隔です。画質設定はiPhoneで描画するときの転送量に反映されます。")
+          .font(.caption)
+      }
+    }
+  }
 }

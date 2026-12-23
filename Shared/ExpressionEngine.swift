@@ -75,7 +75,17 @@ struct ExpressionEngine {
   private var face: [String: Float]?
   private var held: [String: Float]?
   private var lostAt: Int64?
-  private var resume: (from: [String: Float], at: Int64)?
+  private var lossOptions: TrackingOptions?
+  private var exiting = false
+  private var drinking = false
+  private func lossWeight(_ t: Int64) -> Float {
+    guard let lostAt else { return 0 }
+    if exiting && lossOptions?.holdOcclusion == true { return 1 }
+    let age = Double(t - lostAt) / 1e6
+    guard let options = lossOptions else { return Timing.decay(age) }
+    return 1 - options.release(at: age, drinking: drinking)
+  }
+  private var resume: (from: [String: Float], at: Int64, contribution: Float)?
   private var approach = [String: Float]()
   private var head = Array(repeating: OneEuro(minCutoff: 2, beta: 0.03), count: 3)
   private var gaze = Array(repeating: OneEuro(minCutoff: 2.5, beta: 0.6), count: 2)
@@ -93,7 +103,7 @@ struct ExpressionEngine {
   /// or repeated within its generation, so the newest values keep priority.
   @discardableResult
   mutating func evaluate(_ input: InputFrame, _ settings: ExpressionSettings,
-                         _ adjustments: [String: Adjustment] = [:], rounding: Bool = false) -> Bool {
+                         _ adjustments: [String: Adjustment] = [:], rounding: Bool = false, tracking: TrackingOptions? = nil) -> Bool {
     let t = input.captureTime
     let next = Generation(session: input.sessionID, epoch: input.epoch)
     guard order.accept(input) else { return false }
@@ -103,13 +113,20 @@ struct ExpressionEngine {
     voice = (input.audioEpoch, input.audioSource)
     generation = next
     stamp = t
-    output = frame(input, gap: gap, dt: Float(min(1, gap)), settings, adjustments, rounding: rounding)
+    if input.faceMissing && lostAt == nil && held != nil {
+      lossOptions = tracking ?? TrackingOptions()
+      drinking = input.mouthCover > 0.5
+    }
+    if input.faceMissing { exiting = input.visibility > 0 && input.visibility < 1 && tracking?.fadeExit != false }
+    output = frame(input, gap: gap, dt: Float(min(1, gap)), settings, adjustments, rounding: rounding, smoothReturn: tracking?.smoothReturn != false)
     return true
   }
 
   /// The input source changed. Nothing measured by the previous source is held, no effect
   /// carries over and the filter derivative history starts again.
   private mutating func regenerate(_ t: Int64, gap: Double) {
+    exiting = false
+    lossOptions = nil
     // Fresh filters: neither a position nor a held gaze of the old source survives.
     let initial = ExpressionEngine()
     head = initial.head
@@ -143,15 +160,24 @@ struct ExpressionEngine {
   }
 
   private func lost(_ t: Int64) -> [String: Float] {
-    let weight = lostAt.map { Timing.decay(Double(t - $0) / 1e6) } ?? 0
+    let weight = lossWeight(t)
     guard let held else { return Self.neutral }
-    return Self.neutral.merging(held.blended([:], 1 - weight)) { _, b in b }
+    var result = Self.neutral.merging(held.blended([:], 1 - weight)) { _, b in b }
+    if let lostAt, lossOptions?.holdOcclusion == true {
+      let age = Double(t - lostAt) / 1e6
+      for key in ["ParamEyeLOpen", "ParamEyeROpen", "face.eyeLOpen", "face.eyeROpen",
+        "face.blinkL", "face.blinkR", "face.winkLeft", "face.winkRight", "arkit.eyeBlinkLeft",
+        "arkit.eyeBlinkRight", "face.mouthOpen", "ParamMouthOpenY", "arkit.jawOpen", "face.jawOpen", "arkit.tongueOut"] {
+        if let v = result[key] { result[key] = TrackingOptions.transient(v, key: key, age: age) }
+      }
+    }
+    return result
   }
 
   private static func neutral(_ id: String) -> Float { ExpressionChannel.dictionary[id]?.neutral ?? 0 }
 
   private mutating func frame(_ input: InputFrame, gap: Double, dt: Float, _ s: ExpressionSettings,
-                              _ adjustments: [String: Adjustment], rounding: Bool) -> Output {
+                              _ adjustments: [String: Adjustment], rounding: Bool, smoothReturn: Bool) -> Output {
     let t = input.captureTime
     var values = [String: Float](minimumCapacity: input.values.count)
     for (id, raw) in input.values {
@@ -175,8 +201,14 @@ struct ExpressionEngine {
       // Skipped frames age the last pose just as observed loss does.
       if lostAt == nil, hadFace, gap > Timing.hold { lostAt = t - Int64(gap * 1e6) }
       if lostAt != nil {
-        resume = (lost(t), t)
+        let contribution = lossOptions == nil ? 0 : lossWeight(t)
+        // ARKit may briefly report its rest coefficients when it reacquires a face.
+        let settling = lossOptions?.holdOcclusion == true && t - (lostAt ?? t) > 200_000
+        let lead = settling ? -90_000 : contribution > 0 ? min(33_333, input.duration) : 0
+        resume = smoothReturn ? (lost(t), t - lead, contribution) : nil
+        exiting = false
         lostAt = nil
+        lossOptions = nil
         reseed = true
       }
     } else if lostAt == nil {
@@ -196,25 +228,26 @@ struct ExpressionEngine {
       let since = faceStamp.map { Float(min(0.5, max(0, Double(input.faceTime! - $0) / 1e6))) } ?? 0
       face = filter(measured, dt: reseed ? 0 : since, reseed: reseed, adjustments)
       faceStamp = input.faceTime
-      held = face
     }
     var weight: Float
     var pose: [String: Float]
     if present {
       let current = face ?? [:]
       if let r = resume {
-        weight = Timing.smooth(Float(Double(t - r.at) / 1e6 / Timing.recover))
-        pose = r.from.blended(current, weight)
-        if weight >= 1 { resume = nil }
+        let blend = Timing.smooth(Float(Double(t - r.at) / 1e6 / Timing.recover))
+        pose = r.from.blended(current, blend)
+        weight = r.contribution + (1 - r.contribution) * blend
+        if blend >= 1 { resume = nil }
       } else {
         weight = 1
         pose = current
       }
+      held = pose
       for (id, c) in input.confidence where pose[id] != nil {
         pose[id] = Self.neutral(id) + (pose[id]! - Self.neutral(id)) * unit(c)
       }
     } else {
-      weight = lostAt.map { Timing.decay(Double(t - $0) / 1e6) } ?? 0
+      weight = lossWeight(t)
       pose = lost(t)
     }
     let lostFor = lostAt.map { Double(t - $0) / 1e6 } ?? 0
@@ -303,7 +336,7 @@ struct ExpressionEngine {
     let sigh = LipSync.proposal(InferenceChannel.sigh, values, input.confidence)?.value ?? 0
     let heard = pose["face.mouthOpen"] != nil || audio != nil
     let open = LipSync.opening(face: pose["face.mouthOpen"] ?? 0, faceWeight: pose["face.mouthOpen"] == nil ? 0 : (1 - unit(s.lipSync)) * weight,
-                               faceClose: pose["face.lipClose"], audio: lip)
+                               faceClose: pose["face.lipClose"], audio: lip) * (1 - input.mouthCover)
     let mouth = Channel.byID["ParamMouthOpenY"]!
     pose["face.mouthOpen"] = open
     pose["ParamMouthOpenY"] = (adjustments["ParamMouthOpenY"] ?? mouth.initial).correct(open, mouth)
@@ -346,7 +379,7 @@ struct ExpressionEngine {
     for (id, v) in pose {
       out.values[id] = v
       out.confidence[id] = present ? unit(input.confidence[id] ?? 1) : 0
-      out.validity[id] = present ? .valid : held == nil ? .missing : lostFor >= Timing.decay ? .expired : .interrupted
+      out.validity[id] = present ? .valid : held == nil ? .missing : weight <= 0 ? .expired : .interrupted
     }
     for (id, c) in estimated {
       out.confidence[id] = unit(c)

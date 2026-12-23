@@ -156,7 +156,11 @@ jobs:
           sed -i -E "s/^  version .*/  version \"$VERSION\"/;s/^  sha256 .*/  sha256 \"$DIGEST\"/" "$file"
           echo "$CASK  $file" | sha256sum -c -
           if git diff --quiet; then exit 0; fi
-          test "$old" != "$VERSION"
+          if [ "$old" = "$VERSION" ]; then
+            # Allow only the original 0.2.1 archive to be replaced by this rebuild.
+            test "$VERSION" = 0.2.1
+            git show "HEAD:$file" | grep -Fx '  sha256 "3e97665c0bc7ff2c5cc6a34028d22a2819bd01010ca3fe5f7c324df9b2603c64"'
+          fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "puricamera $VERSION" -- "$file"
           git push origin HEAD:main

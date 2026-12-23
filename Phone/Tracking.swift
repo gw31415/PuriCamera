@@ -103,6 +103,20 @@ struct TrackingDemand {
   }
 }
 
+/// A route commit and the replacement preview subscription arrive separately.
+struct TrackingHandoff {
+  private(set) var pending: UUID?
+
+  mutating func deferStop(wanted: Bool, foreground: Bool, running: Bool) -> Bool {
+    guard !wanted, foreground, running else {
+      pending = nil
+      return false
+    }
+    if pending == nil { pending = UUID() }
+    return true
+  }
+}
+
 enum CameraAccess { case undetermined, granted, denied }
 
 enum TrackingIssue: Equatable {
@@ -319,5 +333,185 @@ struct TrackingState {
     notice = nil
     sampled = nil
     missingSince = nil
+  }
+}
+
+/// Blend the reference frame, not the current head movement.
+struct CenterTransition {
+  struct Reference {
+    var rotation: simd_quatf
+    var position: SIMD3<Float>
+    var gaze: SIMD2<Float>
+    init?(_ center: FaceCenter) {
+      guard let rotation = center.orientation, let position = center.position else { return nil }
+      self.rotation = rotation
+      self.position = position
+      gaze = center.gaze
+    }
+  }
+  var origin: Reference?
+  var start = 0.0
+
+  func reference(_ center: FaceCenter, at time: Double) -> Reference? {
+    guard var result = Reference(center), let origin, time < start + 0.55 else { return Reference(center) }
+    let u = Float(max(0, (time - start) / 0.55))
+    let t = u * u * (3 - 2 * u)
+    result.rotation = simd_slerp(origin.rotation, result.rotation, t)
+    result.position = origin.position + (result.position - origin.position) * t
+    result.gaze = origin.gaze + (result.gaze - origin.gaze) * t
+    return result
+  }
+}
+
+/// Positions are normalized camera coordinates, independent of the user's center.
+struct FacePresence {
+  private var history: [(Double, SIMD2<Float>)] = []
+  private var missingSince: Double?
+  private var detections = [Double]()
+  private var lastFrame: Double?
+  private var movingOut = false
+  private var ignoreUntil = -Double.infinity
+
+  mutating func interrupt() {
+    let hidden = exited, opacity = shown
+    self = FacePresence()
+    exited = hidden
+    shown = opacity
+  }
+
+  mutating func deviceMoved(at time: Double) {
+    ignoreUntil = time + 0.35
+    history.removeAll(keepingCapacity: true)
+    movingOut = false
+  }
+  private(set) var exited = false
+  private var shown: Float = 1
+  private var lastTick: Double?
+
+  mutating func observe(_ point: SIMD2<Float>?, at time: Double) {
+    if let lastFrame, !(0...0.20).contains(time - lastFrame) {
+      history.removeAll(keepingCapacity: true)
+      movingOut = false
+      detections.removeAll(keepingCapacity: true)
+      if !exited { missingSince = nil }
+    }
+    lastFrame = time
+    guard let point else {
+      if missingSince == nil { missingSince = time }
+      if movingOut && time - (missingSince ?? time) >= 0.32 { exited = true }
+      history.removeAll(keepingCapacity: true)
+      return
+    }
+    movingOut = false
+    missingSince = nil
+    if exited, point.x.isFinite, point.y.isFinite {
+      detections.removeAll { time - $0 > 0.26 }
+      detections.append(time)
+      if detections.count >= 3, let first = detections.first, time - first >= 0.12 {
+        exited = false
+        detections.removeAll(keepingCapacity: true)
+      }
+    }
+    guard time > ignoreUntil, point.x.isFinite, point.y.isFinite else { history.removeAll(keepingCapacity: true); return }
+    history.removeAll { time - $0.0 > 0.68 }
+    // Require sustained travel towards the same edge, not a single bad pose.
+    if let first = history.first, time - first.0 >= 0.08,
+       let mid = history.last(where: { time - $0.0 >= 0.075 && $0.0 - first.0 >= 0.025 }) {
+      for axis in 0...1 {
+        let sign: Float = point[axis] < 0.5 ? -1 : 1
+        let end = (point[axis] - 0.5) * sign
+        let middle = (mid.1[axis] - 0.5) * sign
+        let begin = (first.1[axis] - 0.5) * sign
+        let slow = end >= 0.38
+        if end >= 0.31 && middle >= 0.18 && middle - begin >= (slow ? 0.018 : 0.035) &&
+           end - begin >= (slow ? 0.035 : 0.085) && end - middle >= (slow ? 0.005 : 0.014) {
+          movingOut = true
+        }
+      }
+    }
+    history.append((time, point))
+  }
+
+  mutating func visibility(at time: Double, enabled: Bool) -> Float {
+    let delta = Float(min(0.08, max(0, time - (lastTick ?? time))))
+    lastTick = time
+    if enabled && exited { shown = max(0, shown - delta / 0.45) }
+    else { shown = min(1, shown + delta / 0.35) }
+    return shown * shown * (3 - 2 * shown)
+  }
+}
+
+/// A foreground object across several lower-face samples is stronger evidence
+/// than a jaw opening or head tilt. Never infer an occlusion from speech alone.
+struct MouthCover {
+  private var first: Double?
+  private var last: Double?
+  private var confirmed = false
+  private var clean = [String: Float]()
+  private var previous = [String: Float]()
+  private var savedAt = -Double.infinity
+  private(set) var amount: Float = 0
+
+  static func foreground(_ distances: [Float]) -> Bool? {
+    guard distances.count >= 6 else { return nil }
+    return distances.filter { $0 > 0.052 }.count * 5 >= distances.count * 3
+  }
+
+  private func release(at time: Double) -> Float {
+    guard let last else { return 1 }
+    let u = Float(min(1, max(0, (time - last - 0.20) / 0.30)))
+    return u * u * (3 - 2 * u)
+  }
+
+  // Also evaluated by the output clock when ARKit no longer has an anchor.
+  func strength(at time: Double) -> Float {
+    guard confirmed, let first else { return 0 }
+    let u = Float(min(1, max(0, (time - first) / 0.13)))
+    return u * u * (3 - 2 * u) * (1 - release(at: time))
+  }
+
+  mutating func update(_ foreground: Bool?, at time: Double, face: inout [String: Float]) {
+    if let last, time - last > (confirmed ? 0.50 : 0.12) {
+      confirmed = false
+      first = nil
+    }
+    if foreground == true {
+      if first == nil { first = time }
+      last = time
+      if time - (first ?? time) >= 0.025 { confirmed = true }
+    } else if foreground == false && !confirmed { first = nil }
+    amount = strength(at: time)
+    if !confirmed && first == nil && time - savedAt >= 0.08 {
+      clean = previous
+      previous = face.filter { key, _ in
+        key.hasPrefix("arkit.mouth") || key.hasPrefix("arkit.jaw") || key.hasPrefix("ParamMouth")
+          || key == "arkit.tongueOut" || key == "arkit.cheekPuff"
+      }
+      if clean.isEmpty || time - savedAt > 1 { clean = previous }
+      savedAt = time
+    }
+    guard first != nil else { return }
+    let live = release(at: time)
+    for (key, value) in clean {
+      let shape = key == "ParamMouthForm" || key.hasPrefix("arkit.mouthSmile") || key.hasPrefix("arkit.mouthFrown")
+      let target = shape ? value : value * (1 - amount)
+      let current = face[key] ?? 0
+      face[key] = target + (current - target) * live
+    }
+  }
+}
+
+/// Drive the 30 Hz stream from AR timestamps. A wall-clock floor coalesces
+/// callbacks delivered in a burst. The timer covers interruptions and denials.
+struct CaptureCadence {
+  private var lastCapture = -Double.infinity
+  private var lastOutput = -Double.infinity
+  mutating func accept(_ stamp: Double?, at time: Double) -> Bool {
+    if let stamp {
+      guard stamp - lastCapture >= 0.028, time - lastOutput >= 0.014 else { return false }
+      lastCapture = stamp
+    } else if time - lastOutput < 0.029 { return false }
+    lastOutput = time
+    return true
   }
 }

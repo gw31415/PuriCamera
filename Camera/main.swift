@@ -13,6 +13,14 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
   var stamp = CMTime.invalid
   var pending = false
   var outputStart = CMTime.invalid
+  var started = false
+  var lastOutput = CMTime.invalid
+  var presented = CMTime.invalid
+  var phase = CameraPhase()
+  var reanchor = false
+  #if DEBUG
+  private let timing = Logger(subsystem:"dev.amas.PuriCamera.macOS.Camera", category:"timing")
+  #endif
   var timer: DispatchSourceTimer?
   var slate: CVPixelBuffer?
   func setup() throws {
@@ -41,10 +49,15 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
       return
     }
     guard timer == nil else { return }
+    started = false
+    lastOutput = .invalid
+    presented = .invalid
+    phase = CameraPhase()
+    reanchor = false
     outputStart = hostClock()
     let timer = DispatchSource.makeTimerSource(queue: serial)
     self.timer = timer
-    timer.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
+    timer.schedule(deadline: input.users > 0 ? .now() : .distantFuture, repeating: .nanoseconds(33_333_333))
     timer.setEventHandler { [weak self] in self?.tick() }
     timer.resume()
   }
@@ -61,7 +74,9 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
           // Some sinks return nil immediately. Poll only during active delivery.
           if self.stamp.isValid, (hostClock() - self.stamp).seconds < 0.25 {
             self.pending = true
-            serial.asyncAfter(deadline: .now() + .milliseconds(8)) { [weak self] in
+            let elapsed = (hostClock() - self.stamp).seconds
+            let interval = (0.020...0.045).contains(elapsed) ? 2 : 8
+            serial.asyncAfter(deadline: .now() + .milliseconds(interval)) { [weak self] in
               guard let self, self.input.epoch == epoch else { return }
               self.pending = false
               self.consume()
@@ -83,6 +98,7 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
         else { return }
         self.latest = im
         self.stamp = pts
+        self.present(now)
         self.input.stream.notifyPropertiesChanged([
           receipt: CMIOExtensionPropertyState(value: self.input.ack)
         ])
@@ -91,14 +107,47 @@ final class Provider: NSObject, CMIOExtensionProviderSource, CMIOExtensionDevice
   }
   func tick() {
     consume()
-    let t = hostClock()
+    present(hostClock())
+  }
+  func present(_ t: CMTime) {
+    // Follow incoming frames, keeping the timer as a heartbeat during stalls.
+    // Coalesce bursts and suppress a timer event already queued before a send.
+    let fresh = latest != nil && stamp != presented
+    let pts = cameraPTS(after: lastOutput, now: t, reanchor: reanchor)
+    if pts > t {
+      timer?.schedule(deadline: .now() + (pts - t).seconds, repeating: .nanoseconds(33_333_333))
+      return
+    }
+    if fresh, presented.isNumeric {
+      let grace = phase.grace(age: (t - stamp).seconds,
+        interval: (stamp - presented).seconds, now: t.seconds)
+      if grace > 0 {
+        reanchor = true
+        timer?.schedule(deadline: .now() + grace, repeating: .nanoseconds(33_333_333))
+        return
+      }
+    }
     // Reject stale arrivals above, but keep showing the last good avatar during jitter.
     // Closing the sink calls reset() immediately. A stalled client times out separately.
     if stamp.isValid, (t - stamp).seconds > 3.0 { latest = nil }
-    guard output.users > 0, let image = latest ?? slate, let frame = sample(image, t) else {
-      return
+    guard output.users > 0,
+      let image = cameraImage(latest: latest, slate: slate, started: started),
+      let frame = sample(image, pts)
+    else { return }
+    started = true
+    lastOutput = pts
+    reanchor = false
+    // Give a slightly late frame priority over a duplicate while keeping
+    // the heartbeat tied to the nominal PTS, including on 15/25 Hz input.
+    let heartbeat = (pts + duration - t).seconds + (fresh ? 0.006 : 0)
+    timer?.schedule(deadline: .now() + heartbeat, repeating: .nanoseconds(33_333_333))
+    output.stream.send(frame, discontinuity: [], hostTimeInNanoseconds: UInt64(pts.seconds * 1e9))
+    if fresh, latest != nil {
+      presented = stamp
+      #if DEBUG
+      timing.debug("PuriOut \(Int64((self.stamp.seconds*1e6).rounded())),\(Int64((t-self.stamp).seconds*1e6))")
+      #endif
     }
-    output.stream.send(frame, discontinuity: [], hostTimeInNanoseconds: UInt64(t.seconds * 1e9))
   }
   var availableProperties: Set<CMIOExtensionProperty> {
     [.providerManufacturer, .deviceModel, .deviceTransportType]
@@ -209,7 +258,12 @@ final class Stream: NSObject, CMIOExtensionStreamSource {
   func startStream() throws {
     users += 1
     changed()
-    if sink { owner?.consume() }
+    if sink, let owner {
+      if !owner.started {
+        owner.timer?.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
+      }
+      owner.consume()
+    }
   }
   func stopStream() throws {
     users = max(0, users - 1)

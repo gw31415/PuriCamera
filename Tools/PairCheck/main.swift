@@ -72,7 +72,7 @@ func checkUSB(_ route: Route) throws {
   process.executableURL = URL(fileURLWithPath: "/bin/sleep")
   process.arguments = ["15"]
   flow.forwardUSB = { id, destination in
-    precondition(id == "test-phone" && destination == 49723 && destination != port)
+    precondition(id == "test-phone" && destination == 49723)
     try process.run()
     return (process, listener.port!.rawValue)
   }

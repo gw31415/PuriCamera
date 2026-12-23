@@ -299,7 +299,7 @@ final class ModelActionPlayer {
   ///   returns to 0; their own fade in and fade out times are applied on top of the weight.
   func apply(
     _ values: inout [String: Float], at time: Double, tracked: Set<String>,
-    actions: [String: Float]
+    actions: [String: Float], fading: Set<String> = [], influence: Float = 0
   ) {
     guard let set = actionSet, time.isFinite else { return }
     func weight(_ id: String, _ fallback: Float) -> Double {
@@ -317,7 +317,7 @@ final class ModelActionPlayer {
         }
         // Motions that take turns fade at both ends so the hand-over does not jump.
         let turn = idle.count > 1 ? envelope(motion, phase, loop: false) : 1
-        overlay(motion, &values, at: phase, weight: weight(motion.id, 1) * turn, excluding: tracked)
+        overlay(motion, &values, at: phase, weight: weight(motion.id, 1) * turn, excluding: tracked, fading: fading, influence: influence)
         break
       }
     }
@@ -365,7 +365,7 @@ final class ModelActionPlayer {
 
   private func overlay(
     _ motion: ModelActionSet.Motion, _ values: inout [String: Float], at local: Double,
-    weight: Double, excluding tracked: Set<String>?
+    weight: Double, excluding tracked: Set<String>?, fading: Set<String> = [], influence: Float = 0
   ) {
     guard weight > 0, local.isFinite, motion.duration > 0 else { return }
     let time = motion.loop ? local.truncatingRemainder(dividingBy: motion.duration) : local
@@ -373,7 +373,8 @@ final class ModelActionPlayer {
     for curve in motion.curves {
       if tracked?.contains(curve.parameter) == true { continue }
       let current = values[curve.parameter] ?? base[curve.parameter] ?? 0
-      let next = current + (curve.value(at: time) - current) * w
+      let amount = fading.contains(curve.parameter) ? w * (1 - influence) : w
+      let next = current + (curve.value(at: time) - current) * amount
       if next.isFinite { values[curve.parameter] = next }
     }
   }

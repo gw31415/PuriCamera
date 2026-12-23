@@ -43,7 +43,40 @@ struct Adjustment: Codable, Equatable {
     return (u * gain + offset) * scale
   }
 }
+struct TrackingOptions: Codable, Equatable {
+  var smoothCenter = true
+  var holdOcclusion = true
+  var mouthProtection: Bool?
+  var protectMouth: Bool {
+    get { mouthProtection ?? true }
+    set { mouthProtection = newValue }
+  }
+  var relax = true
+  var fadeExit = true
+  var smoothReturn = true
+
+  func release(at age: Double, drinking: Bool) -> Float {
+    let hold = holdOcclusion ? (drinking ? 7.0 : 4.0) : 0
+    guard age >= hold else { return 0 }
+    guard relax else { return 1 }
+    return ExpressionEngine.Timing.smooth(Float((age - hold) / (holdOcclusion ? 2.4 : 0.68)))
+  }
+
+  // A blink or a syllable ending behind an object must not freeze for seconds.
+  static func transient(_ value: Float, key: String, age: Double) -> Float {
+    switch key {
+    case "ParamEyeLOpen", "ParamEyeROpen", "face.eyeLOpen", "face.eyeROpen":
+      return value + max(0, 0.78 - value) * ExpressionEngine.Timing.smooth(Float((age - 0.12) / 0.22))
+    case "face.blinkL", "face.blinkR", "face.winkLeft", "face.winkRight", "arkit.eyeBlinkLeft", "arkit.eyeBlinkRight":
+      return value * (1 - ExpressionEngine.Timing.smooth(Float((age - 0.12) / 0.22)))
+    default:
+      return value * (1 - ExpressionEngine.Timing.smooth(Float((age - 0.10) / 0.24)))
+    }
+  }
+}
+
 struct Profile: Codable, Equatable {
+  var tracking: TrackingOptions?
   var model = ""
   var face = [String: Adjustment]()
   var params = [String: [String: Adjustment]]()
@@ -73,6 +106,9 @@ final class PoseEngine {
   private var lastValues = [String: Float]()
   private var last: [Float]?
   private var order = FrameOrder()
+  private var faceAxes = Set<String>()
+  private var legacyLoss: (time: Int64, pose: [String: Float], drinking: Bool)?
+  private var legacyReturn: (time: Int64, pose: [String: Float])?
   private var legacyFace: (session: UUID, epoch: UInt64, time: Int64)?
   private var voice: (epoch: UInt64, source: String?)?
   /// Snapshot of the last evaluated frame, for the input status display.
@@ -104,7 +140,9 @@ final class PoseEngine {
       return result
     }
     legacyFace = nil
-    guard engine.evaluate(input, settings, profile.face, rounding: settings.rounding[profile.model] == true) else {
+    legacyLoss = nil
+    legacyReturn = nil
+    guard engine.evaluate(input, settings, profile.face, rounding: settings.rounding[profile.model] == true, tracking: profile.tracking) else {
       return last ?? avatar.base
     }
     status = engine.output
@@ -113,8 +151,17 @@ final class PoseEngine {
     let mapped = model.map(engine.output, at: input.captureTime, glide: &glide, wasFixed: wasFixed, previous: lastValues)
     var values = mapped.values
     tracked = mapped.tracked.union(physics.outputs)
+    if input.faceTime != nil && engine.output.faceWeight == 1 { faceAxes = mapped.tracked }
+    if input.faceTime == nil && engine.output.faceWeight == 1 { tracked.formUnion(faceAxes) }
+    let blending = engine.output.faceWeight < 1 && !faceAxes.isEmpty
+    if blending {
+      tracked.subtract(faceAxes)
+      tracked.formUnion(physics.outputs)
+      if engine.output.tracked.contains("ParamMouthOpenY") { tracked.insert("ParamMouthOpenY") }
+    }
     // Expressions and idle motions come before physics, and skip the tracked parameters.
-    player.apply(&values, at: Double(input.captureTime) / 1e6, tracked: tracked, actions: engine.output.actions)
+    player.apply(&values, at: Double(input.captureTime) / 1e6, tracked: tracked, actions: engine.output.actions,
+      fading: blending ? faceAxes : [], influence: engine.output.faceWeight)
     for (id, v) in values where !v.isFinite { values[id] = nil }
     // A fixed value reaches the physics input and, after physics, the parameter itself.
     let fixed = model.fixedValues.filter { $0.value.isFinite }
@@ -136,13 +183,37 @@ final class PoseEngine {
     }
     // Bridge short TrueDepth dropouts in the renderer only, like the expression
     // engine. Never turn the held pose into a camera observation or hold audio.
-    if let stamp = input.faceTime {
-      legacyFace = raw["arkit.jawOpen"] == nil ? nil : (input.sessionID, input.epoch, stamp)
+    let options = profile.tracking ?? TrackingOptions()
+    if legacyFace?.session != input.sessionID || legacyFace?.epoch != input.epoch {
+      legacyFace = nil
+      legacyLoss = nil
+      legacyReturn = nil
     }
-    let bridge = input.faceTime == nil && legacyFace.map {
-      $0.session == input.sessionID && $0.epoch == input.epoch
-        && input.captureTime >= $0.time && input.captureTime - $0.time <= 150_000
+    if let stamp = input.faceTime {
+      if let loss = legacyLoss, options.smoothReturn {
+        let delay = input.captureTime - loss.time > 200_000 ? 90_000 : -min(input.duration, 33_333)
+        legacyReturn = (input.captureTime + delay, previous)
+      }
+      legacyLoss = nil
+      legacyFace = raw["arkit.jawOpen"] == nil ? nil : (input.sessionID, input.epoch, stamp)
+    } else if let last = legacyFace, input.faceMissing, legacyLoss == nil {
+      legacyLoss = (last.time, previous, input.mouthCover > 0.5)
+      legacyReturn = nil
+    }
+    let bridge = input.faceTime == nil && !input.faceMissing && legacyFace.map {
+      input.captureTime >= $0.time && input.captureTime - $0.time <= 150_000
     } == true
+    var transition: (pose: [String: Float], weight: Float)?
+    if let loss = legacyLoss {
+      let age = Double(input.captureTime - loss.time) / 1e6
+      let fading = input.visibility > 0 && input.visibility < 1 && options.fadeExit && options.holdOcclusion
+      let progress = fading ? 0 : options.release(at: age, drinking: loss.drinking)
+      transition = (loss.pose, progress)
+    } else if let start = legacyReturn {
+      let progress = ExpressionEngine.Timing.smooth(Float(input.captureTime - start.time) / 200_000)
+      transition = (start.pose, progress)
+      if progress >= 1 { legacyReturn = nil }
+    }
     // A changed microphone must not inherit the previous one's smoothed opening.
     if let voice, voice != (input.audioEpoch, input.audioSource) {
       previous["ParamMouthOpenY"] = nil
@@ -168,7 +239,18 @@ final class PoseEngine {
       let a = profile.face[c.id] ?? c.initial
       let target = a.correct(raw[c.id] ?? (c.eye ? 1 : 0), c)
       let old = previous[c.id] ?? target
-      values[c.id] = old + (target - old) * a.response
+      if let transition, let prior = transition.pose[c.id], c.id != "ParamMouthOpenY" || raw["audio.open"] == nil {
+        var from = prior
+        if let loss = legacyLoss, options.holdOcclusion, c.eye || c.id == "ParamMouthOpenY" {
+          from = TrackingOptions.transient(prior, key: c.id, age: Double(input.captureTime - loss.time) / 1e6)
+        }
+        values[c.id] = from + (target - from) * transition.weight
+      } else {
+        values[c.id] = old + (target - old) * a.response
+      }
+    }
+    if input.mouthCover > 0, let jaw = values["ParamMouthOpenY"] {
+      values["ParamMouthOpenY"] = jaw * (1 - input.mouthCover)
     }
     previous = values
     values["ParamBreath"] = 0.5 + 0.5 * sin(Float(Double(input.captureTime) / 1e6) * 1.7)

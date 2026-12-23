@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(PuriCamera LANGUAGES CXX)
+project(PuriCamera LANGUAGES C CXX)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "PuriCamera targets Windows 11 x64")
 endif()
@@ -12,7 +12,11 @@ set(OPENSSL_MSVC_STATIC_RT TRUE)
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(pugixml CONFIG REQUIRED)
-add_executable(PuriCamera WIN32 native/app.cpp)
+file(GLOB PURISM CONFIGURE_DEPENDS "../Core/*.c")
+add_executable(PuriCamera WIN32 native/app.cpp ${PURISM})
+set_property(TARGET PuriCamera PROPERTY C_STANDARD 17)
+target_compile_definitions(PuriCamera PRIVATE PSM_COMPAT_VERSION=0x05010000L)
+install(FILES ../Core/LICENSE DESTINATION licenses RENAME Purism.txt)
 add_library(PuriCameraSource SHARED native/source.cpp native/source.def)
 set_target_properties(PuriCameraSource PROPERTIES PREFIX "")
 foreach(target PuriCamera PuriCameraSource)
@@ -25,8 +29,16 @@ foreach(target PuriCamera PuriCameraSource)
 endforeach()
 target_link_libraries(PuriCamera PRIVATE OpenSSL::SSL OpenSSL::Crypto
   nlohmann_json::nlohmann_json pugixml::pugixml
-  mfsensorgroup d3d11 dxgi shell32 user32 advapi32 ws2_32 dnsapi iphlpapi crypt32 bcrypt)
+  mfsensorgroup windowscodecs d3dcompiler d3d11 dxgi shell32 user32 advapi32 ws2_32 dnsapi iphlpapi crypt32 bcrypt)
 if(MINGW)
+  # Some MinGW import libraries predate the Windows 11 virtual camera API.
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/camera-import.a"
+    COMMAND "${CMAKE_DLLTOOL}" -d "${CMAKE_CURRENT_SOURCE_DIR}/native/camera-import.def"
+            -l "${CMAKE_CURRENT_BINARY_DIR}/camera-import.a"
+    DEPENDS native/camera-import.def VERBATIM)
+  add_custom_target(CameraImport DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/camera-import.a")
+  add_dependencies(PuriCamera CameraImport)
+  target_link_libraries(PuriCamera PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/camera-import.a")
   target_link_options(PuriCamera PRIVATE -municode)
 endif()
 install(TARGETS PuriCamera PuriCameraSource RUNTIME DESTINATION .)

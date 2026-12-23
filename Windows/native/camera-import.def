@@ -1,0 +1,3 @@
+LIBRARY mfsensorgroup.dll
+EXPORTS
+    MFCreateVirtualCamera

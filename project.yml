@@ -8,7 +8,7 @@ settings:
   DEVELOPMENT_TEAM: P5X9736J6B
   CODE_SIGN_STYLE: Automatic
   MARKETING_VERSION: '0.2.1'
-  CURRENT_PROJECT_VERSION: 41
+  CURRENT_PROJECT_VERSION: 43
   ENABLE_USER_SCRIPT_SANDBOXING: YES
   HEADER_SEARCH_PATHS: $(SRCROOT)/Core
   GCC_PREPROCESSOR_DEFINITIONS: $(inherited) PSM_COMPAT_VERSION=0x05010000L
@@ -73,7 +73,11 @@ targets:
     templates: [client]
     type: application
     platform: macOS
-    sources: [Host, IPC]
+    sources:
+      - Host
+      - IPC
+      - path: docs/images/iphone-guide.png
+        buildPhase: resources
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: dev.amas.PuriCamera.macOS
     dependencies:
@@ -105,7 +109,7 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: dev.amas.PuriCamera.macOS.Camera
       # Version independently of the host. Bump only for camera extension releases.
-      CURRENT_PROJECT_VERSION: 41
+      CURRENT_PROJECT_VERSION: 49
       MARKETING_VERSION: '0.2.1'
       PRODUCT_NAME: dev.amas.PuriCamera.macOS.Camera
       SKIP_INSTALL: YES

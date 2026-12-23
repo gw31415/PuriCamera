@@ -105,7 +105,13 @@ struct Decoder {
 
 struct Output {
     std::mutex lock;
-    Frame image;
+    Frame image, backdrop;
+    const Frame *source = nullptr;
+    void setBackground(const Frame *frame) {
+        std::lock_guard guard(lock);
+        if(!frame) { backdrop.clear(); source=nullptr; }
+        else if(frame!=source) { backdrop=*frame; source=frame; }
+    }
     ULONGLONG last = 0;
     std::atomic<ULONGLONG> demand{0};
     void clear() {
@@ -121,7 +127,7 @@ struct Output {
     Frame read() {
         std::lock_guard guard(lock);
         if (!last || GetTickCount64() - last >= 3000)
-            return blank();
+            return backdrop.empty()?blank():backdrop;
         return image;
     }
     void serve(std::stop_token stop) {

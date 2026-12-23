@@ -393,24 +393,31 @@ final class AudioFeatureExtractor {
       var scale: Float = 1 / 256
       vDSP_vsmul(out, 1, &scale, out, 1, UInt(s.count))
     }
-    let source = smooth.withUnsafeBufferPointer { $0.baseAddress! }
-    return difference.withUnsafeMutableBufferPointer { d in
-      var cumulative: Float = 0, best = 0
-      for lag in 1...limit {
-        var value: Float = 0
-        vDSP_distancesq(source, 1, source + lag, 1, &value, span)
-        cumulative += value
-        let normalized = cumulative > 0 ? value * Float(lag) / cumulative : 1
-        d[lag] = normalized
-        if best == 0, lag > 32, normalized < 0.15 { best = lag }
+    return smooth.withUnsafeBufferPointer { samples in
+      let source = samples.baseAddress!
+      return difference.withUnsafeMutableBufferPointer { d in
+        var cumulative: Float = 0, best = 0
+        for lag in 1...limit {
+          var value: Float = 0
+          vDSP_distancesq(source, 1, source + lag, 1, &value, span)
+          cumulative += value
+          let normalized = cumulative > 0 ? value * Float(lag) / cumulative : 1
+          d[lag] = normalized
+          // Stop once the right neighbour of the first valley is available.
+          if best > 0 {
+            guard normalized < d[best] else { break }
+            best = lag
+          } else if lag > 32, normalized < 0.15 {
+            best = lag
+          }
+        }
+        guard best > 0 else { return nil }
+        guard best > 1, best < limit else { return Float(AudioAnalysis.rate) / Float(best) }
+        let a = d[best - 1], b = d[best], c = d[best + 1]
+        let curve = a - 2 * b + c
+        let shift = curve > 0 ? 0.5 * (a - c) / curve : 0
+        return Float(AudioAnalysis.rate) / (Float(best) + shift)
       }
-      guard best > 0 else { return nil }
-      while best < limit, d[best + 1] < d[best] { best += 1 }
-      guard best > 1, best < limit else { return Float(AudioAnalysis.rate) / Float(best) }
-      let a = d[best - 1], b = d[best], c = d[best + 1]
-      let curve = a - 2 * b + c
-      let shift = curve > 0 ? 0.5 * (a - c) / curve : 0
-      return Float(AudioAnalysis.rate) / (Float(best) + shift)
     }
   }
 

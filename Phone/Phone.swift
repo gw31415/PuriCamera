@@ -35,10 +35,13 @@ final class Tracker: NSObject, ARSessionDelegate {
     motion.startDeviceMotionUpdates(to: sensorQueue) { [weak self] data, _ in
       guard let data else { return }
       let g = data.gravity
-      let rate = data.rotationRate.z
+      let spin = data.rotationRate
+      let rate = spin.z
+      let moved = spin.x * spin.x + spin.y * spin.y + spin.z * spin.z > 0.36
       let t = data.timestamp - appTimeOrigin
       work.async { [weak self] in
         guard let self, self.generation == token else { return }
+        if moved { self.presence.deviceMoved(at: t) }
         self.rotation.update(x: g.x, y: g.y, rate: rate, time: t)
         if t - self.lastLabel >= 0.15 {
           self.lastLabel = t
@@ -48,9 +51,10 @@ final class Tracker: NSObject, ARSessionDelegate {
       }
     }
   }
-  var listener: NWListener?
+  let hub = ComputerHub()
   var peers = [UUID: Link](), requests = [UUID: Packet]()
   var avatar: Avatar?
+  private var cadence = CaptureCadence()
   var tick: DispatchSourceTimer?
   var publish: (String, Bool, Mode?, Bool, Bool, TrackingIssue?) -> Void = { _, _, _, _, _, _ in }
   private var macUse = MacCameraUse()
@@ -59,6 +63,9 @@ final class Tracker: NSObject, ARSessionDelegate {
   var committed: UUID?
   var renderQueue = DispatchQueue(label: "avatar.gpu", qos: .userInitiated)
   var engine = VideoEngine()
+  private var forceIDR = false
+  private var limitUntil = 0.0
+  private var fallbackH264 = false
   var began = 0.0
   private var lastStatus = "単体モード"
   private var shown: (String?, Bool) = (nil, false)
@@ -68,10 +75,15 @@ final class Tracker: NSObject, ARSessionDelegate {
     let visible = tracking.showsFace(at: time)
     shown = (tracking.label(at: time), visible)
     publish(
-      shown.0 ?? text, listener != nil, committed.flatMap { requests[$0]?.mode }, visible,
+      shown.0 ?? text, hub.running, committed.flatMap { requests[$0]?.mode }, visible,
       visible && (committed.map { !paused.contains($0) } ?? false), tracking.issue)
   }
   var streaming = false
+  var qualityChanged: (VideoOptions) -> Void = { _ in }
+  func requestQuality(_ options:VideoOptions) {
+    guard desktop == .mac, let id = committed, let request = requests[id] else { return }
+    peers[id]?.send(Packet(kind:"requestQuality",id:request.id,videoOptions:options))
+  }
   var preference: (Route, Bool) -> Void = { _, _ in }
   func request(_ m: Mode, route: Route, automatic: Bool) {
     guard let id = committed, let p = requests[id] else { return }
@@ -81,9 +93,20 @@ final class Tracker: NSObject, ARSessionDelegate {
   /// Input history identity. It outlives route changes; each camera session is a new epoch.
   private let source = UUID()
   private var epoch: UInt64 = 0, inputSequence: UInt64 = 0
+  private var callbackTime: Int64 = 0
   private var faceTime: Int64?
   private var lastGaze: SIMD2<Float>?
   private var captureClock = CaptureClock()
+  private var centerTransition = CenterTransition()
+  private var presence = FacePresence()
+  private var explicitLoss = false
+  private var mouthCover = MouthCover()
+  private func resetPresence() {
+    presence.interrupt()
+    mouthCover = MouthCover()
+    centerTransition = CenterTransition()
+    explicitLoss = false
+  }
   @discardableResult private func inputFrame(fresh: Bool) -> InputFrame {
     inputSequence += 1
     let values = fresh ? face : [:]
@@ -91,6 +114,9 @@ final class Tracker: NSObject, ARSessionDelegate {
       sessionID: source, epoch: epoch, sequence: inputSequence, captureTime: microseconds(now()),
       duration: 33_333, faceTime: fresh ? faceTime : nil, values: values,
       confidence: values.mapValues { _ in 1 }, measuredGaze: fresh && lastGaze != nil)
+    input.visibility = presence.visibility(at: now(), enabled: Studio.shared.current.tracking?.fadeExit != false)
+    input.mouthCover = Studio.shared.current.tracking?.protectMouth == false ? 0 : mouthCover.strength(at: now())
+    input.faceMissing = explicitLoss && !fresh && tracking.issue != .stalled
     var local: InputFrame?
     if streaming {
       Microphone.shared.enrich(&input)
@@ -101,34 +127,37 @@ final class Tracker: NSObject, ARSessionDelegate {
     Studio.shared.sample(input, localOverride: local)
     return input
   }
-  private static let blendShapes: [(String, ARFaceAnchor.BlendShapeLocation)] = [
-    ("browDownLeft", .browDownLeft), ("browDownRight", .browDownRight),
-    ("browInnerUp", .browInnerUp), ("browOuterUpLeft", .browOuterUpLeft),
-    ("browOuterUpRight", .browOuterUpRight), ("cheekPuff", .cheekPuff),
-    ("cheekSquintLeft", .cheekSquintLeft), ("cheekSquintRight", .cheekSquintRight),
-    ("eyeBlinkLeft", .eyeBlinkLeft), ("eyeBlinkRight", .eyeBlinkRight),
-    ("eyeLookDownLeft", .eyeLookDownLeft), ("eyeLookDownRight", .eyeLookDownRight),
-    ("eyeLookInLeft", .eyeLookInLeft), ("eyeLookInRight", .eyeLookInRight),
-    ("eyeLookOutLeft", .eyeLookOutLeft), ("eyeLookOutRight", .eyeLookOutRight),
-    ("eyeLookUpLeft", .eyeLookUpLeft), ("eyeLookUpRight", .eyeLookUpRight),
-    ("eyeSquintLeft", .eyeSquintLeft), ("eyeSquintRight", .eyeSquintRight),
-    ("eyeWideLeft", .eyeWideLeft), ("eyeWideRight", .eyeWideRight),
-    ("jawForward", .jawForward), ("jawLeft", .jawLeft), ("jawOpen", .jawOpen),
-    ("jawRight", .jawRight), ("mouthClose", .mouthClose),
-    ("mouthDimpleLeft", .mouthDimpleLeft), ("mouthDimpleRight", .mouthDimpleRight),
-    ("mouthFrownLeft", .mouthFrownLeft), ("mouthFrownRight", .mouthFrownRight),
-    ("mouthFunnel", .mouthFunnel), ("mouthLeft", .mouthLeft),
-    ("mouthLowerDownLeft", .mouthLowerDownLeft), ("mouthLowerDownRight", .mouthLowerDownRight),
-    ("mouthPressLeft", .mouthPressLeft), ("mouthPressRight", .mouthPressRight),
-    ("mouthPucker", .mouthPucker), ("mouthRight", .mouthRight),
-    ("mouthRollLower", .mouthRollLower), ("mouthRollUpper", .mouthRollUpper),
-    ("mouthShrugLower", .mouthShrugLower), ("mouthShrugUpper", .mouthShrugUpper),
-    ("mouthSmileLeft", .mouthSmileLeft), ("mouthSmileRight", .mouthSmileRight),
-    ("mouthStretchLeft", .mouthStretchLeft), ("mouthStretchRight", .mouthStretchRight),
-    ("mouthUpperUpLeft", .mouthUpperUpLeft), ("mouthUpperUpRight", .mouthUpperUpRight),
-    ("noseSneerLeft", .noseSneerLeft), ("noseSneerRight", .noseSneerRight),
-    ("tongueOut", .tongueOut),
-  ]
+  private static let blendShapes = {
+    let channels: [(String, ARFaceAnchor.BlendShapeLocation)] = [
+      ("browDownLeft", .browDownLeft), ("browDownRight", .browDownRight),
+      ("browInnerUp", .browInnerUp), ("browOuterUpLeft", .browOuterUpLeft),
+      ("browOuterUpRight", .browOuterUpRight), ("cheekPuff", .cheekPuff),
+      ("cheekSquintLeft", .cheekSquintLeft), ("cheekSquintRight", .cheekSquintRight),
+      ("eyeBlinkLeft", .eyeBlinkLeft), ("eyeBlinkRight", .eyeBlinkRight),
+      ("eyeLookDownLeft", .eyeLookDownLeft), ("eyeLookDownRight", .eyeLookDownRight),
+      ("eyeLookInLeft", .eyeLookInLeft), ("eyeLookInRight", .eyeLookInRight),
+      ("eyeLookOutLeft", .eyeLookOutLeft), ("eyeLookOutRight", .eyeLookOutRight),
+      ("eyeLookUpLeft", .eyeLookUpLeft), ("eyeLookUpRight", .eyeLookUpRight),
+      ("eyeSquintLeft", .eyeSquintLeft), ("eyeSquintRight", .eyeSquintRight),
+      ("eyeWideLeft", .eyeWideLeft), ("eyeWideRight", .eyeWideRight),
+      ("jawForward", .jawForward), ("jawLeft", .jawLeft), ("jawOpen", .jawOpen),
+      ("jawRight", .jawRight), ("mouthClose", .mouthClose),
+      ("mouthDimpleLeft", .mouthDimpleLeft), ("mouthDimpleRight", .mouthDimpleRight),
+      ("mouthFrownLeft", .mouthFrownLeft), ("mouthFrownRight", .mouthFrownRight),
+      ("mouthFunnel", .mouthFunnel), ("mouthLeft", .mouthLeft),
+      ("mouthLowerDownLeft", .mouthLowerDownLeft), ("mouthLowerDownRight", .mouthLowerDownRight),
+      ("mouthPressLeft", .mouthPressLeft), ("mouthPressRight", .mouthPressRight),
+      ("mouthPucker", .mouthPucker), ("mouthRight", .mouthRight),
+      ("mouthRollLower", .mouthRollLower), ("mouthRollUpper", .mouthRollUpper),
+      ("mouthShrugLower", .mouthShrugLower), ("mouthShrugUpper", .mouthShrugUpper),
+      ("mouthSmileLeft", .mouthSmileLeft), ("mouthSmileRight", .mouthSmileRight),
+      ("mouthStretchLeft", .mouthStretchLeft), ("mouthStretchRight", .mouthStretchRight),
+      ("mouthUpperUpLeft", .mouthUpperUpLeft), ("mouthUpperUpRight", .mouthUpperUpRight),
+      ("noseSneerLeft", .noseSneerLeft), ("noseSneerRight", .noseSneerRight),
+      ("tongueOut", .tongueOut),
+    ]
+    return channels.map { ("arkit." + $0.0, $0.1) }
+  }()
   var seq: UInt64 = 0, encoding = false
   var pose: PoseEngine?
   func switchModel(_ pipeline: PoseEngine) {
@@ -145,63 +174,41 @@ final class Tracker: NSObject, ARSessionDelegate {
     syncCamera()
   }
   private var desktop = Desktop.mac
+  private var known = [UUID:Set<String>]()
+  private var native = [UUID:WindowsModel]()
   private var videoSession = VideoSession()
-  private var discoveryKey = Data()
-
-  private func announceAvailability() {
-    if desktop == .windows {
-      let nonce = UUID().uuidString
-      let proof = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8), using: SymmetricKey(data: discoveryKey))
-      let txt = NWTXTRecord(["proof": Data(proof).base64EncodedString()])
-      listener?.service = NWListener.Service(name: "PuriPhone-" + nonce, type: windowsService, txtRecord: txt)
-      return
-    }
-    listener?.service = NWListener.Service(name: "PuriPhone-" + UUID().uuidString, type: service)
-  }
-
-  func start(_ code: String, desktop: Desktop) {
-    guard listener == nil else { return }
+  func start(_ computers: Computers) {
     guard ARFaceTrackingConfiguration.isSupported else {
       status("顔追跡が利用できません")
       return
     }
     do {
-
-      guard let file = Studio.shared.file else { throw Failure("モデルがありません") }
-      pose = try PoseEngine(file)
-      avatar = pose?.avatar
-      Studio.shared.changed = { [weak self] in self?.switchModel($0) }
-      self.desktop = desktop
-      if desktop == .windows, let key = Data(base64Encoded: code) {
-        discoveryKey = Data(HMAC<SHA256>.authenticationCode(for: Data("PuriCamera.discovery.v1".utf8), using: SymmetricKey(data: key)))
+      if pose == nil {
+        guard let file = Studio.shared.file else { throw Failure("モデルがありません") }
+        pose = try PoseEngine(file)
+        avatar = pose?.avatar
+        Studio.shared.changed = { [weak self] in self?.switchModel($0) }
       }
-      let params = Pair.parameters(code, desktop == .mac)
-      params.allowLocalEndpointReuse = true
-      let l = try NWListener(using: params, on: port)
-      listener = l
-      announceAvailability()
-      l.stateUpdateHandler = { [weak self, weak l] s in
-        guard let self, let l, self.listener === l else { return }
-        if case .failed(let e) = s {
-          self.stop(e.localizedDescription)
-          self.syncCamera()
-        }
-      }
-      l.newConnectionHandler = { [weak self, weak l] c in
-        guard let self, let l, self.listener === l else {
-          c.cancel()
-          return
-        }
-        self.accept(c)
-      }
-      l.start(queue: work)
-      status("PCからの接続を待っています")
+      hub.tracker = self
+      hub.update(computers)
+      if committed == nil { status("PCからの接続を待っています") }
     } catch {
       stop(error.localizedDescription)
       syncCamera()
     }
   }
-  func syncCamera() {
+
+  func resetOwner() {
+    // Drop old asynchronous encodes and the previous PC's subscriptions.
+    engine = VideoEngine()
+    encoding = false
+    videoSession = VideoSession()
+    committed = nil
+    Studio.shared.attach(nil)
+    syncCamera()
+  }
+  private var handoff = TrackingHandoff()
+  func syncCamera(stopExpired: Bool = false) {
     let cameraActive = committed.map { requests[$0] != nil && !paused.contains($0) } ?? false
     if macUse.started(preview: Studio.shared.remoteWatching, camera: cameraActive) {
       pausePreview()
@@ -209,7 +216,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     let wanted =
       TrackingDemand(
         foreground: foreground, calibrating: calibrationID != nil,
-        localPreview: Studio.shared.localWatching, listening: listener != nil,
+        localPreview: Studio.shared.localWatching, listening: hub.running,
         remotePreview: Studio.shared.remoteWatching,
         activeRequests: requests.keys.contains { !paused.contains($0) }
       ).wanted
@@ -218,9 +225,21 @@ final class Tracker: NSObject, ARSessionDelegate {
       Studio.shared.allowsAudio
         && TrackingDemand(
           foreground: foreground, localPreview: Studio.shared.localWatching,
-          listening: listener != nil, remotePreview: Studio.shared.remoteWatching,
+          listening: hub.running, remotePreview: Studio.shared.remoteWatching,
           activeRequests: cameraActive
         ).wanted)
+    // Keep ARKit and its expression filters alive across a short gap. Audio
+    // demand above and the subscriptions that permit sending still end immediately.
+    let previous = handoff.pending
+    if handoff.deferStop(wanted: wanted, foreground: foreground && !stopExpired, running: tracking.running) {
+      if previous == nil, let ticket = handoff.pending {
+        work.asyncAfter(deadline: .now() + .milliseconds(750)) { [weak self] in
+          guard let self, self.handoff.pending == ticket else { return }
+          self.syncCamera(stopExpired: true)
+        }
+      }
+      return
+    }
     // The tick follows demand, so a paired Mac still gets neutral frames without a camera.
     let changed = wanted != streaming
     if changed {
@@ -248,7 +267,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     case .none: break
     }
     if changed && !wanted {
-      status(listener == nil ? "単体モード" : committed == nil ? "PCからの接続を待っています" : "PCに接続済み")
+      status(!hub.running ? "単体モード" : committed == nil ? "PCからの接続を待っています" : "PCに接続済み")
     } else {
       status(action == .start ? "顔追跡中" : lastStatus)
     }
@@ -261,9 +280,13 @@ final class Tracker: NSObject, ARSessionDelegate {
   }
   private func startTicking() {
     let t = DispatchSource.makeTimerSource(queue: work)
+    cadence = CaptureCadence()
     tick = t
     t.schedule(deadline: .now(), repeating: .nanoseconds(33_333_333))
-    t.setEventHandler { [weak self] in self?.frame() }
+    t.setEventHandler { [weak self] in
+      guard let self, self.streaming, self.cadence.accept(nil,at:now()) else { return }
+      self.frame()
+    }
     t.resume()
     beginMotion()
   }
@@ -282,11 +305,21 @@ final class Tracker: NSObject, ARSessionDelegate {
     let session = ARSession()
     ar = session
     epoch += 1
+    resetPresence()
     captureClock = CaptureClock()
     session.delegateQueue = work
     session.delegate = self
     let config = ARFaceTrackingConfiguration()
     config.maximumNumberOfTrackedFaces = 1
+    config.isLightEstimationEnabled = false
+    // Preserve the camera, field of view and depth data. Prefer 60 Hz only
+    // when the device offers it at the same resolution as its default.
+    let preferred = config.videoFormat
+    if preferred.framesPerSecond < 60, let fast = ARFaceTrackingConfiguration.supportedVideoFormats.first(where: {
+      $0.captureDeviceType == preferred.captureDeviceType &&
+      $0.captureDevicePosition == preferred.captureDevicePosition &&
+      $0.imageResolution == preferred.imageResolution && $0.framesPerSecond == 60
+    }) { config.videoFormat = fast }
     session.run(config, options: [.resetTracking, .removeExistingAnchors])
     watchFrames()
   }
@@ -294,6 +327,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     ar?.delegate = nil
     ar?.pause()
     ar = nil
+    resetPresence()
     lastGaze = nil
     face = [:]
     faceTime = nil
@@ -330,16 +364,30 @@ final class Tracker: NSObject, ARSessionDelegate {
         paused.insert(id)
         link.send(Packet(kind: "ready", id: p.id, videoSession: p.videoSession))
       }
+    case "assetNext", "assetReady", "assetFailed", "assetBusy":
+      guard link.nativeAllowed, let model = native[id], let request = requests[id],
+        model.revision == p.hash, request.usage == p.usage, !paused.contains(id) else { return }
+      if p.kind == "assetNext" && p.seq == UInt64(model.offset) { model.next(link,request) }
+      if p.kind == "assetReady" && model.done && !model.failed {
+        model.bytes.removeAll()
+        model.deadline = nil
+        model.ready = true
+      }
+      if p.kind == "assetFailed" { model.ready = false; model.failed = true; model.bytes.removeAll() }
+      if p.kind == "assetBusy" { model.ready = false }
+      return
     case "ping":
       link.send(Packet(kind: "pong", id: p.id, videoSession: p.videoSession))
       return
     case "commit" where requests[id] != nil:
       guard videoSession.commit(id, p) else { return }
       committed = id
+      hub.remember()
       link.send(Packet(kind: "ack", id: p.id, videoSession: p.videoSession, operation: p.operation))
     case "pause" where requests[id] != nil:
       paused.insert(id)
       requests[id]?.usage = nil
+      native[id] = nil
     case "resume" where paused.contains(id) && p.usage != nil:
       requests[id]?.usage = p.usage
       paused.remove(id)
@@ -351,17 +399,10 @@ final class Tracker: NSObject, ARSessionDelegate {
     status(paused.contains(id) ? "Windowsに接続済み" : "Windowsへ配信中")
   }
 
-  func accept(_ c: NWConnection) {
-    if desktop == .windows && peers.count - videoSession.routes.count >= 4 {
-      c.cancel()
-      return
-    }
-    guard peers.count < 6 else {
-      c.cancel()
-      return
-    }
+  func accept(_ link: Link, desktop: Desktop) {
+    self.desktop = desktop
     let id = UUID()
-    let link = Link(c)
+    let release = link.closed
     peers[id] = link
     if desktop == .windows {
       watchVideoLink(link)
@@ -370,8 +411,11 @@ final class Tracker: NSObject, ARSessionDelegate {
         if self.videoSession.routes[id] == nil { link.close() }
       }
     }
-    link.closed = { [weak self] _ in
+    link.closed = { [weak self] reason in
+      release?(reason)
       guard let self else { return }
+      self.known[id] = nil
+      self.native[id] = nil
       self.videoSession.leave(id)
       self.paused.remove(id)
       self.peers[id] = nil
@@ -379,18 +423,41 @@ final class Tracker: NSObject, ARSessionDelegate {
       if self.committed == id {
         Studio.shared.attach(nil)
         self.committed = nil
-        // A fresh service name wakes a waiting Mac even if the cable never moved.
-        self.announceAvailability()
         self.status("切替中")
       }
       self.syncCamera()
-      if self.requests.isEmpty, self.listener != nil { self.status("PCからの接続を待っています") }
+      if self.requests.isEmpty, self.hub.running { self.status("PCからの接続を待っています") }
     }
     link.packet = { [weak self, weak link] p in
       guard let self, let link else { return }
       if self.desktop == .windows {
         self.receiveVideo(p, id, link)
         return
+      }
+      if self.requests[id]?.id == p.id {
+        if p.kind == "clockProbe" {
+          link.send(Packet(kind:"clockReply",id:p.id,seq:p.seq,operation:UInt64(max(0,microseconds(now())))))
+          return
+        }
+        if p.kind == "modelAvailable" || p.kind == "modelUnavailable" {
+          guard p.hash == self.avatar?.fingerprint else { return }
+          if p.kind == "modelAvailable" { self.known[id]?.insert(p.hash) }
+          else { self.known[id]?.remove(p.hash); self.forceIDR = true }
+          return
+        }
+        if p.kind == "reduce" { self.limitUntil = now()+5; return }
+        if p.kind == "keyframe" {
+          self.forceIDR = true
+          self.limitUntil = now() + 5
+          if p.seq >= 2 { self.fallbackH264 = true }
+          return
+        }
+        if p.kind == "quality", let opts = p.videoOptions {
+          self.requests[id]?.videoOptions = opts
+          if self.committed == id { self.qualityChanged(opts) }
+          self.fallbackH264 = false
+          return
+        }
       }
       if p.kind == "ping", self.committed == id, self.requests[id]?.id == p.id {
         link.send(Packet(kind: "pong", id: p.id))
@@ -401,7 +468,7 @@ final class Tracker: NSObject, ARSessionDelegate {
         return
       }
       if self.committed == id,
-        p.kind.hasPrefix("model") || ["studio", "modify", "watch"].contains(p.kind)
+        p.kind.hasPrefix("model") || ["backgroundGet", "backgroundData", "studio", "modify", "watch"].contains(p.kind)
       {
         Studio.shared.receive(p)
         return
@@ -434,6 +501,13 @@ final class Tracker: NSObject, ARSessionDelegate {
           return
         }
         self.requests[id] = p
+        if p.videoVersion == 2 {
+          link.send(Packet(kind:"capabilities",id:p.id,capabilities:.local))
+          self.known[id] = Set(String(decoding:p.image ?? Data(),as:UTF8.self).split(separator:",").map(String.init))
+        }
+        if !p.mode.usb && p.videoVersion == 2 { link.realtime.listen() }
+        self.forceIDR = true
+        self.fallbackH264 = false
         if p.seq == 1 {
           self.paused.insert(id)
           link.send(Packet(kind: "ready", id: p.id, capabilities: .local))
@@ -441,12 +515,14 @@ final class Tracker: NSObject, ARSessionDelegate {
         self.syncCamera()
       } else if p.kind == "commit", self.requests[id]?.id == p.id {
         self.committed = id
+        self.hub.remember()
         Studio.shared.attach(
           { [weak link] in link?.send($0) }, session: p.id,
           peer: self.requests[id]?.capabilities)
         self.syncCamera()
         if let request = self.requests[id], let route = request.policy {
           self.preference(route, request.automaticRender == true)
+          self.qualityChanged(request.videoOptions ?? VideoOptions())
         }
         self.status(
           self.paused.contains(id)
@@ -454,9 +530,9 @@ final class Tracker: NSObject, ARSessionDelegate {
         link.send(Packet(kind: "ack", id: p.id, capabilities: .local))
       }
     }
-    link.start()
   }
   func stop(_ reason: String, background: Bool = false) {
+    handoff = TrackingHandoff()
     let wasForeground = foreground
     // Link closure callbacks reconcile tracking while we tear down the session.
     foreground = false
@@ -465,9 +541,9 @@ final class Tracker: NSObject, ARSessionDelegate {
     Microphone.shared.setTrial(false)
     Microphone.shared.setDemand(false)
     defer { foreground = wasForeground && !background }
-    listener?.cancel()
-    listener = nil
-    discoveryKey = Data()
+    hub.stop()
+    engine = VideoEngine()
+    encoding = false
     streaming = false
     stopTicking()
     if tracking.reset() == .stop { endSession() }
@@ -481,7 +557,7 @@ final class Tracker: NSObject, ARSessionDelegate {
     if background { Studio.shared.demand = nil }
     calibrationID = nil
     calibrationState(nil)
-    tracking.center = FaceCenter()
+    // TrackingState.reset discards partial samples and retains the completed reference.
     status(reason)
   }
   private var calibrationID: UUID?
@@ -522,6 +598,7 @@ final class Tracker: NSObject, ARSessionDelegate {
   func sessionWasInterrupted(_ session: ARSession) {
     guard session === ar else { return }
     tracking.interrupt()
+    resetPresence()
     lastGaze = nil
     Adaptation.shared.reset()
     Studio.shared.resetCameraInference()
@@ -545,8 +622,16 @@ final class Tracker: NSObject, ARSessionDelegate {
     if interrupted { Microphone.shared.refresh(retry: false) }
     let time = now()
     let capture = captureClock.align(frame.timestamp - appTimeOrigin, now: time)
+    defer {
+      if streaming, cadence.accept(capture,at:now()) {
+        tick?.schedule(deadline:.now() + .milliseconds(44),repeating:.nanoseconds(33_333_333))
+        self.frame()
+      }
+    }
     guard let a = frame.anchors.lazy.compactMap({ $0 as? ARFaceAnchor }).first(where: { $0.isTracked })
     else {
+      presence.observe(nil, at: capture)
+      explicitLoss = true
       tracking.faceMissing()
       lastGaze = nil
       face = [:]
@@ -554,6 +639,11 @@ final class Tracker: NSObject, ARSessionDelegate {
       return
     }
     let cam = frame.camera
+    let world = a.transform.columns.3
+    let size = cam.imageResolution
+    let projected = cam.projectPoint(SIMD3(world.x, world.y, world.z), orientation: .landscapeRight, viewportSize: size)
+    presence.observe(SIMD2(Float(projected.x / size.width), Float(projected.y / size.height)), at: capture)
+    explicitLoss = false
     let portrait = cam.viewMatrix(for: .portrait)
     let quarter = simd_quatf(cam.viewMatrix(for: .landscapeRight) * portrait.inverse)
     let poseInPortrait = simd_quatf(portrait * a.transform)
@@ -570,27 +660,31 @@ final class Tracker: NSObject, ARSessionDelegate {
     let position = RotationFilter.corrected(
       simd_quatf(angle: 0, axis: SIMD3<Float>(0, 0, 1)), quarterTurn: quarter, roll: roll ?? 0
     ).act(SIMD3<Float>(column.x, column.y, column.z))
-    func b(_ key: ARFaceAnchor.BlendShapeLocation) -> Float { a.blendShapes[key]?.floatValue ?? 0 }
+    let shapes = a.blendShapes
+    func b(_ key: ARFaceAnchor.BlendShapeLocation) -> Float { shapes[key]?.floatValue ?? 0 }
     let blink = SIMD2<Float>(b(.eyeBlinkLeft), b(.eyeBlinkRight))
     let eyes = EyeDirection.measure(a.leftEyeTransform.columns.2, a.rightEyeTransform.columns.2, blink: blink)
+    let oldCenter = calibrationID == nil ? nil : centerTransition.reference(tracking.center, at: capture)
     if tracking.center.sample(orientation, position, manual: calibrationID != nil,
       eyeAngles: max(blink.x, blink.y) < 0.5 ? eyes : nil) {
+      centerTransition = CenterTransition(origin: Studio.shared.current.tracking?.smoothCenter == false ? nil : oldCenter, start: capture)
       calibrationID = nil
       reportCalibration(nil)
       syncCamera()
       guard streaming else { return }
     }
+    let reference = centerTransition.reference(tracking.center, at: capture)
     let v = RotationFilter.angles(
-      orientation, center: tracking.center.orientation ?? orientation)
+      orientation, center: reference?.rotation ?? orientation)
     if let eyes {
-      lastGaze = EyeDirection.normalized(eyes, center: tracking.center.gaze)
+      lastGaze = EyeDirection.normalized(eyes, center: reference?.gaze ?? .zero)
     } else if min(blink.x, blink.y) < 0.8 {
       lastGaze = nil
     }
     face = [
       "ParamAngleX": v.x, "ParamAngleY": v.y, "ParamAngleZ": v.z, "ParamBodyAngleX": v.x,
       "ParamBodyAngleY": v.y, "ParamBodyAngleZ": v.z,
-      "ParamEyeLOpen": 1 - b(.eyeBlinkLeft), "ParamEyeROpen": 1 - b(.eyeBlinkRight),
+      "ParamEyeLOpen": 1 - blink.x, "ParamEyeROpen": 1 - blink.y,
       "ParamEyeBallX": lastGaze?.x ?? (b(.eyeLookOutLeft) - b(.eyeLookInLeft)),
       "ParamEyeBallY": lastGaze?.y ?? (b(.eyeLookUpLeft) - b(.eyeLookDownLeft)),
       "ParamMouthOpenY": b(.jawOpen),
@@ -598,14 +692,20 @@ final class Tracker: NSObject, ARSessionDelegate {
         - b(.mouthFrownRight), "ParamBrowLY": b(.browInnerUp) - b(.browDownLeft),
       "ParamBrowRY": b(.browInnerUp) - b(.browDownRight),
     ]
+    face.reserveCapacity(face.count + Self.blendShapes.count + 3)
     for (name, location) in Self.blendShapes {
-      if let value = a.blendShapes[location] { face["arkit." + name] = value.floatValue }
+      if let value = shapes[location] { face[name] = value.floatValue }
     }
     // Metres from the calibrated position; +x is the person's own left.
-    let offset = position - (tracking.center.position ?? position)
+    let offset = position - (reference?.position ?? position)
     face["head.x"] = offset.x
     face["head.y"] = offset.y
     face["head.z"] = offset.z
+    if Studio.shared.current.tracking?.protectMouth != false {
+      mouthCover.update(MouthCover.foreground(frame, anchor: a), at: capture, face: &face)
+      if mouthCover.amount > 0.5 { presence.deviceMoved(at: capture) }
+    } else if mouthCover.amount > 0 { mouthCover = MouthCover() }
+    callbackTime = microseconds(time)
     faceTime = microseconds(capture)
     tracking.face(received: now())
   }
@@ -633,9 +733,10 @@ final class Tracker: NSObject, ARSessionDelegate {
         if requests[id]?.mode.phone == true { packet.health?.renderMS = (now() - began) * 1000 }
       }
       Studio.shared.piggyback(&packet)
-    } else {
+    } else if requests[id]?.videoVersion != 2 {
       packet.capabilities = .local
     }
+    packet.videoVersion = requests[id]?.videoVersion
     peers[id]?.send(packet)
   }
   func frame() {
@@ -670,18 +771,43 @@ final class Tracker: NSObject, ARSessionDelegate {
     let values = pose.values(input, Studio.shared.projected(Studio.shared.current))
     seq += 1
     let n = seq
+    if desktop == .windows, let id = committed, let link = peers[id], link.nativeAllowed,
+       let p = requests[id], p.videoVersion == 2, p.hash == "auto", !paused.contains(id), p.usage != nil {
+      let bg = CameraBackground.current
+      if let model = native[id], let deadline = model.deadline, !model.failed, now() > deadline {
+        model.retry(link,p)
+      }
+      if native[id]?.avatar !== avatar || native[id]?.background !== bg || native[id]?.fade != (Studio.shared.current.tracking?.fadeExit != false) {
+        let model = WindowsModel(avatar,bg)
+        native[id] = model
+        model.prepare { [weak self,weak model,weak link] in
+          guard let self, let model, let link, self.native[id] === model, self.committed == id,
+            self.requests[id]?.usage == p.usage, !self.paused.contains(id) else { return }
+          model.next(link,p)
+        }
+      }
+    }
+    func needsVideo(_ id:UUID,_ p:Packet) -> Bool {
+      if desktop == .windows { return committed != id || native[id]?.ready != true }
+      return p.mode.phone || known[id]?.contains(avatar.fingerprint) == false
+    }
     var video = [UUID: UUID]()
     for (id, p) in requests where !paused.contains(id) && peers[id]?.busy == false {
-      if p.mode.phone {
+      if desktop == .windows, committed == id, let model = native[id], model.ready,
+         peers[id]?.nativeAllowed == true, let usage = p.usage {
+        peers[id]?.send(Packet(kind:"frame",id:p.id,hash:model.revision,seq:n,values:values,
+          heat:heat.rawValue,videoVersion:2,videoSession:p.videoSession,usage:usage,visibility:input.visibility))
+      } else if needsVideo(id,p) {
         video[id] = p.id
       } else {
         var packet = Packet(
           kind: "frame", id: p.id, hash: avatar.fingerprint, seq: n, values: values,
-          heat: heat.rawValue)
+          heat: heat.rawValue, visibility: input.visibility < 1 ? input.visibility : nil)
+        packet.captured = input.faceTime
         sendFrame(&packet, to: id)
       }
     }
-    if !requests.values.contains(where: { $0.mode.phone }) {
+    if !requests.contains(where: { !paused.contains($0.key) && needsVideo($0.key,$0.value) }) {
       if engine.used {
         engine = VideoEngine()
         encoding = false
@@ -691,26 +817,57 @@ final class Tracker: NSObject, ARSessionDelegate {
     guard !video.isEmpty, !encoding else { return }
     encoding = true
     began = now()
+    let requestsForVideo = requests.filter { needsVideo($0.key,$0.value) }.values
+    var options: VideoOptions?
+    if desktop == .mac, requestsForVideo.allSatisfy({ $0.videoVersion == 2 }) {
+      options = requestsForVideo.first?.videoOptions ?? VideoOptions()
+      if fallbackH264 || !requestsForVideo.allSatisfy({ $0.videoOptions?.hevc == true }) {
+        options?.hevc = false
+      }
+      if fallbackH264 { options?.intra = true }
+    }
+    if desktop == .windows, requestsForVideo.allSatisfy({ $0.videoVersion == 2 }) {
+      options = VideoOptions(quality:requestsForVideo.first?.videoOptions?.quality ?? 0,intra:true)
+    }
+    if engine.options != options { engine = VideoEngine(options) }
+    let force = forceIDR
+    forceIDR = false
+    let limit = now() < limitUntil ? 2000000 : nil
     let current = engine
+    let callback = callbackTime
+    let poseEnd = microseconds(now())
     let usages = requests.compactMapValues { $0.usage }
     let targets = video
     let background = CameraBackground.current
     current.used = true
     renderQueue.async { [weak self] in
-      current.render(avatar, values, n, background) { data in
+      current.render(avatar, values, n, background, input.visibility, force, limit) { data, renderEnd in
         work.async { [weak self] in
           guard let self, self.engine === current else { return }
           self.encoding = false
+          if data == nil, current.options?.hevc == true {
+            self.fallbackH264 = true
+            return
+          }
           for (id, g) in targets where self.requests[id]?.id == g {
             var packet = Packet(
               kind: data == nil ? "error" : "frame", id: g, seq: n, image: data,
               heat: heat.rawValue)
             if self.desktop == .windows {
               guard let usage = usages[id], self.requests[id]?.usage == usage, !self.paused.contains(id) else { continue }
+              packet.videoVersion = self.requests[id]?.videoVersion
               packet.usage = usage
               packet.videoSession = self.videoSession.session
               self.peers[id]?.send(packet)
             } else {
+              guard !self.paused.contains(id) else { continue }
+              if self.requests[id]?.mode.phone == false { packet.hash = avatar.fingerprint }
+              if let capture = input.faceTime, self.requests[id]?.operation == 3 {
+                packet.timings = [callback,poseEnd,renderEnd,microseconds(now())].map {
+                  UInt32(clamping:$0-capture)
+                }
+              }
+              packet.captured = input.faceTime
               self.sendFrame(&packet, to: id)
             }
           }
@@ -722,31 +879,77 @@ final class Tracker: NSObject, ARSessionDelegate {
 final class VideoEngine {
   var used = false
   private var renderer: Renderer?
-  private let codec = Codec()
+  private let codec: Codec
+  let options: VideoOptions?
+  init(_ options: VideoOptions? = nil) {
+    self.options = options
+    codec = Codec(options)
+  }
   func render(
-    _ avatar: Avatar, _ values: [Float], _ seq: UInt64, _ background: CameraBackground?, _ completion: @escaping (Data?) -> Void
+    _ avatar: Avatar, _ values: [Float], _ seq: UInt64, _ background: CameraBackground?, _ visibility: Float, _ force: Bool, _ limit: Int?, _ completion: @escaping (Data?,Int64) -> Void
   ) {
     if renderer == nil { renderer = try? Renderer(Avatar(avatar.file)) }
-    guard let b = renderer?.draw(values, background: background) else {
-      completion(nil)
+    guard let b = renderer?.draw(values, background: background, visibility: visibility, quality: options?.quality ?? 0) else {
+      completion(nil,0)
       return
     }
-    codec.encode(b, seq, completion)
+    let end = microseconds(now())
+    codec.encode(b, seq, force:force, limit:limit) { completion($0,end) }
   }
 }
 final class PhoneState: ObservableObject {
-  @Published var code = ""
-  @Published private(set) var desktop = Desktop.mac
-  func select(_ next: Desktop) {
-    guard next != desktop, !registering else { return }
-    stop()
-    running = false
-    mode = nil
-    desktop = next
-    flow.desktop = next
-    code = Pair.load(next)
-    UserDefaults.standard.set(next.rawValue, forKey: "selectedDesktop")
-    if foreground { activate() }
+  @Published private(set) var computers = Computers()
+  @Published private(set) var selected: UUID?
+  @Published private(set) var available = Set<UUID>()
+  @Published private(set) var failed = Set<UUID>()
+  @Published private(set) var computerError: String?
+  var current: Computer? { computers.entries.first { $0.id == selected } }
+  var desktop: Desktop { current?.desktop ?? .mac }
+  func togglePreview() {
+    pausedForPC = false
+    previewPlaying.toggle()
+  }
+  func reload() {
+    do {
+      computers = try Computers.load()
+      computerError = nil
+      if foreground { activate() }
+    } catch { computerError = error.localizedDescription }
+  }
+  private func edit(_ change: (inout Computers) -> Void) {
+    guard !registering else { return }
+    do {
+      var next = try Computers.load()
+      change(&next)
+      try next.save()
+      computers = next
+      computerError = nil
+      if next.entries.isEmpty { stop() }
+      else if foreground { activate() }
+    } catch { computerError = error.localizedDescription }
+  }
+  func allowRendering(_ id:UUID,_ consent:Bool) {
+    edit { list in
+      if let i = list.entries.firstIndex(where:{ $0.id == id && $0.desktop == .windows }) {
+        list.entries[i].windowsRendering = consent
+      }
+    }
+  }
+  func select(_ next: UUID?) {
+    edit { $0.pinned = next }
+  }
+  func rename(_ id: UUID, _ name: String) {
+    edit { list in
+      guard let index = list.entries.firstIndex(where: { $0.id == id }) else { return }
+      list.entries[index].name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+    }
+  }
+  func remove(_ id: UUID) { edit { $0.remove(id) } }
+  @Published var stream = VideoOptions()
+  func setQuality(_ value:VideoOptions) {
+    stream = value
+    let t = tracker
+    work.async { t.requestQuality(value) }
   }
   @Published var automatic = false
   var choice: Bool? { automatic ? nil : mode?.phone ?? false }
@@ -758,17 +961,9 @@ final class PhoneState: ObservableObject {
     foreground = true
     let t = tracker
     work.async { t.resumeLocal() }
-    guard !registering, enabled, !code.isEmpty, !running else { return }
-    let k = code
-    let target = desktop
-    work.async { t.start(k, desktop: target) }
-  }
-  func forget() {
-    stop()
-    do {
-      try Pair.remove(desktop)
-      code = ""
-    } catch { flow.note = error.localizedDescription }
+    guard !registering, enabled, !computers.entries.isEmpty else { return }
+    let list = computers
+    work.async { t.start(list) }
   }
   func choose(_ r: Route, phone: Bool?) {
     guard var m = mode else { return }
@@ -781,6 +976,7 @@ final class PhoneState: ObservableObject {
   @Published var camera: TrackingIssue?
   @Published var running = false
   @Published var previewPlaying = true
+  private(set) var pausedForPC = false
   @Published var tracking = false
   @Published var calibration: String?
   @Published var live = false
@@ -788,14 +984,27 @@ final class PhoneState: ObservableObject {
   @Published var mode: Mode?
   let tracker = Tracker()
   init() {
-    desktop = Desktop(rawValue: UserDefaults.standard.string(forKey: "selectedDesktop") ?? "") ?? .mac
-    flow.desktop = desktop
-    code = Pair.load(desktop)
+    reload()
+    tracker.hub.changed = { [weak self] selected, available, failed in
+      DispatchQueue.main.async {
+        self?.selected = selected
+        self?.available = available
+        self?.failed = failed
+      }
+    }
     tracker.pausePreview = { [weak self] in
-      DispatchQueue.main.async { self?.previewPlaying = false }
+      DispatchQueue.main.async {
+        guard let self, self.previewPlaying else { return }
+        self.pausedForPC = true
+        self.previewPlaying = false
+      }
     }
     tracker.calibrationState = { [weak self] value in
       DispatchQueue.main.async { self?.calibration = value }
+    }
+    tracker.qualityChanged = { [weak self] options in
+      Studio.shared.preview.quality = options.quality
+      DispatchQueue.main.async { self?.stream = options }
     }
     tracker.preference = { [weak self] r, automatic in
       DispatchQueue.main.async {
@@ -805,21 +1014,17 @@ final class PhoneState: ObservableObject {
     }
     flow.beginRegistration = { [weak self] in
       self?.registering = true
-      self?.stop()
     }
     flow.cancelled = { [weak self] in
       guard let self else { return }
       self.registering = false
-      self.running = false
       if self.foreground { self.activate() }
     }
-    flow.finished = { [weak self] key in
+    flow.finished = { [weak self] _ in
       guard let self else { return }
       self.registering = false
-      self.running = false
-      self.code = key
       self.enabled = true
-      if self.foreground { self.activate() }
+      self.reload()
     }
     tracker.mounted = { [weak self] text in DispatchQueue.main.async { self?.mount = text } }
     tracker.publish = { [weak self] text, running, mode, tracking, live, camera in
@@ -856,7 +1061,7 @@ final class PhoneState: ObservableObject {
             state.stop(background: true)
           }
         }
-        .onChange(of: state.running || state.tracking) { _, v in
+        .onChange(of: state.running || state.tracking, initial:true) { _, v in
           UIApplication.shared.isIdleTimerDisabled = v
         }
     }
@@ -888,12 +1093,75 @@ private struct ConnectionButton: View {
   }
 }
 
+struct DesktopInstallHelp: View {
+  @State private var desktop = Desktop.mac
+  private let guide = URL(string: "https://gw31415.github.io/PuriCamera/")!
+  var body: some View {
+    List {
+      Section("1. パソコンで開く") {
+        Text("下のリンクをパソコンに送って、パソコンのブラウザで開きます。")
+        ShareLink(item: guide) { Label("PC版の入手先を共有", systemImage: "square.and.arrow.up") }
+        SwiftUI.Link("gw31415.github.io/PuriCamera/", destination: guide)
+      }
+      Section("2. パソコンにインストール") {
+        Picker("インストール手順", selection: $desktop) {
+          ForEach(Desktop.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.pickerStyle(.segmented)
+        if desktop == .mac {
+          Text("「Mac版をダウンロード」を選び、ZIPを展開します。PuriCameraをアプリケーションに移し、起動して設定でカメラ拡張を有効にします。")
+          Text("Appleシリコン搭載のMacとmacOS 14.4以降が必要です。")
+        } else {
+          Text("「Windows版をダウンロード」を選び、PuriCameraSetup.exeを実行します。インストール後、スタートメニューからPuriCameraを開きます。")
+          Text("Windows 11 x64が必要です。")
+        }
+      }
+      Section("3. iPhoneとつなぐ") {
+        Text("まずは両方を同じネットワークにつなぎます。設定に戻り、iPhoneで「PCを追加」、PCで「ペアリング」を押してください。6桁の番号が一致したら両方で承認します。")
+      }
+    }.navigationTitle("PC版の入れ方")
+  }
+}
+
+private struct PausedPreview: View {
+  let desktop: Desktop?
+  let resume: () -> Void
+  @State private var compact = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  var body: some View {
+    Button(action: resume) {
+      VStack(spacing: 10) {
+        Image(systemName: "play.circle").font(.largeTitle)
+        if let desktop, !compact {
+          Text(desktop.rawValue + "に接続しました").font(.headline)
+          Text("省電力のため、iPhoneのプレビューを一時停止中").font(.subheadline)
+        }
+        Text("タップでプレビューを再開").font(.callout)
+      }.multilineTextAlignment(.center).padding().contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .foregroundStyle(.white.opacity(compact ? 0.6 : 0.9))
+    .accessibilityLabel("プレビューを再開")
+    .task(id: desktop) {
+      compact = false
+      guard desktop != nil else { return }
+      do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
+      withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { compact = true }
+    }
+  }
+}
+
 private struct PhonePreview: View {
   @Environment(\.scenePhase) private var phase
   @ObservedObject var state: PhoneState
   @ObservedObject private var studio = Studio.shared
   @State private var settings = false
   @State private var token = UUID()
+
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+  @State private var tools = false
+  private var hideable: Bool {
+    showPreview && state.camera == nil && !voiceOver && state.calibration == nil
+  }
 
   private var showPreview: Bool {
     state.previewPlaying && !state.registering && !settings
@@ -909,17 +1177,31 @@ private struct PhonePreview: View {
       Color.clear
       if state.registering {
         ScrollView {
-          PairControls(flow: state.flow, saved: state.code, forget: state.forget).padding()
+          PairControls(flow: state.flow, saved: "", forget: {}).padding()
         }.defaultScrollAnchor(.center)
       } else if let issue = state.camera {
         CameraNotice(issue: issue, tracker: state.tracker).padding()
+      } else if !state.previewPlaying {
+        PausedPreview(desktop: state.pausedForPC && state.mode != nil ? state.desktop : nil) {
+          state.togglePreview()
+        }
       }
     }
+    .contentShape(Rectangle())
+    .onTapGesture { if hideable { tools.toggle() } }
+    .task(id: tools) {
+      guard tools else { return }
+      try? await Task.sleep(for: .seconds(5))
+      if !Task.isCancelled { tools = false }
+    }
+    .onChange(of: hideable) { tools = false }
+    .animation(.easeInOut(duration: 0.18), value: tools)
     .safeAreaInset(edge: .top) {
+      if !hideable || tools {
       HStack {
         Circle().fill(state.live ? .red : state.tracking ? .green : .secondary)
           .frame(width: 9, height: 9)
-        Text(state.calibration ?? (state.live ? "配信中" : state.mode?.label ?? state.message))
+        Text(state.calibration ?? (state.live ? (state.current?.name ?? "PC") + "に配信中" : state.mode?.label ?? state.message))
           .font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.75)
         Spacer()
         Button { settings = true } label: {
@@ -927,11 +1209,12 @@ private struct PhonePreview: View {
         }.accessibilityLabel("設定").disabled(state.registering)
       }.padding(.leading, 14).background(.regularMaterial, in: Capsule()).padding(.horizontal)
     }
+    }
     .safeAreaInset(edge: .bottom) {
-      if !state.registering {
+      if !state.registering && (!hideable || tools) {
         HStack(spacing: 0) {
           Button {
-            state.previewPlaying.toggle()
+            state.togglePreview()
           } label: {
             Label(state.previewPlaying ? "プレビューを一時停止" : "プレビューを再生",
                   systemImage: state.previewPlaying ? "pause.fill" : "play.fill")
@@ -943,8 +1226,8 @@ private struct PhonePreview: View {
           } label: {
             Label("正面を再設定", systemImage: "faceid").frame(width: 44, height: 44)
           }.disabled(state.calibration == "正面を確認中")
-          PhoneBackgroundControls(floating: true)
-          if state.code.isEmpty {
+          BackgroundButton(floating: true)
+          if state.computers.entries.isEmpty {
             Button { settings = true } label: {
               Label("PCとペアリング", systemImage: "link").labelStyle(.titleAndIcon).font(.caption).padding(.horizontal, 8).frame(minHeight: 44)
             }
@@ -969,20 +1252,21 @@ private struct PhonePreview: View {
     .foregroundStyle(.white)
     .environment(\.colorScheme, .dark)
     .modifier(StudioAlert())
+    .sheet(isPresented: Binding(
+      get: { !settings && studio.showingBackgrounds },
+      set: { if !$0 { studio.showingBackgrounds = false } }
+    )) { BackgroundGallery() }
     .sheet(isPresented: $settings) {
       NavigationStack {
         List {
-          Section("配信と接続") {
+          Section("モデルと背景") {
             StreamingModelRow()
-            Picker("配信先", selection: Binding(get: { state.desktop }, set: state.select)) {
-              ForEach(Desktop.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.disabled(state.registering)
-            if state.code.isEmpty {
-              PairControls(flow: state.flow, saved: state.code, forget: state.forget)
-            }
+            BackgroundButton().buttonStyle(.plain).accessibilityIdentifier("settings-background")
+          }
+          Section("配信と接続") {
             if state.desktop == .windows {
               Text(state.message)
-              Text("WindowsではiPhoneが描画します。PC側の「自動」は接続方法（USB優先）の設定です。Macの登録は保持されます。")
+              Text("ペアリング済みのPCの「…」から、PCでの描画と映像のみの配信を切り替えられます。")
                 .font(.caption).foregroundStyle(.secondary)
               Text("配信中はこの画面を前面に保ってください。")
                 .font(.caption).foregroundStyle(.secondary)
@@ -990,19 +1274,17 @@ private struct PhonePreview: View {
               RoutePicker(
                 route: Binding(get: { state.route }, set: { state.choose($0, phone: state.choice) }),
                 phone: Binding(get: { state.choice }, set: { state.choose(state.route, phone: $0) }))
+              VideoControls(options:Binding(get:{ state.stream },set:state.setQuality))
               StreamingHint()
-            } else if !state.code.isEmpty {
+            } else if !state.computers.entries.isEmpty {
               Text(state.message)
               Text("PCに接続すると、描画する端末と接続方法を選べます。")
                 .font(.caption).foregroundStyle(.secondary)
             }
-            if !state.code.isEmpty && !state.registering { ConnectionButton(state: state) }
+            if !state.computers.entries.isEmpty && !state.registering { ConnectionButton(state: state) }
             if state.tracking { Text(state.mount) }
           }
-          Section("背景画像") {
-            PhoneBackgroundControls()
-            BackgroundHint()
-          }
+          ComputerSettings(state: state)
           Section(Page.customizationTitle) {
             ForEach(Page.customization) { page in
               NavigationLink {
@@ -1010,11 +1292,6 @@ private struct PhonePreview: View {
               } label: {
                 Label(page.rawValue, systemImage: page.icon)
               }
-            }
-          }
-          if !state.code.isEmpty {
-            Section("\(state.desktop.rawValue)とのペアリング") {
-              PairControls(flow: state.flow, saved: state.code, forget: state.forget)
             }
           }
           Section("このアプリについて") {
@@ -1029,7 +1306,8 @@ private struct PhonePreview: View {
         }.navigationTitle("設定").navigationBarTitleDisplayMode(.inline).toolbar {
           ToolbarItem(placement: .confirmationAction) { Button("閉じる") { settings = false } }
         }
-      }.modifier(StudioAlert()).environmentObject(state)
+      }.sheet(isPresented: $studio.showingBackgrounds) { BackgroundGallery() }
+      .modifier(StudioAlert()).environmentObject(state)
     }
     .onChange(of: state.registering) { if state.registering { settings = false } }
     .onChange(of: showPreview, initial: true) { sync() }
@@ -1136,46 +1414,6 @@ private struct PhoneSettingsPage: View {
 }
 
 import PhotosUI
-
-private struct PhoneBackgroundControls: View {
-  var floating = false
-  @ObservedObject private var studio = Studio.shared
-  @State private var photo: PhotosPickerItem?
-  @State private var picking = false
-  var body: some View {
-    Group {
-      if !floating, let image = studio.background {
-        Image(decorative: image, scale: 1).resizable().scaledToFit().clipShape(.rect(cornerRadius: 8))
-      }
-      PhotosPicker(selection: $photo, matching: .images) {
-        Label("写真から選択", systemImage: "photo").frame(minWidth: floating ? 44 : nil, minHeight: floating ? 44 : nil)
-      }.onChange(of: photo) { _, item in
-        guard let item else { return }
-        Task {
-          defer { photo = nil }
-          do {
-            guard let data = try await item.loadTransferable(type: Data.self) else {
-              throw Failure("写真を読み込めませんでした")
-            }
-            studio.setBackground(data: data)
-          } catch { studio.issue = error.localizedDescription }
-        }
-      }
-      Button { picking = true } label: {
-        Label("ファイルから選択", systemImage: "folder").frame(minWidth: floating ? 44 : nil, minHeight: floating ? 44 : nil)
-      }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.image]) { result in
-          do { studio.setBackground(url: try result.get()) }
-          catch { studio.issue = error.localizedDescription }
-        }
-      if studio.background != nil {
-        Button(role: .destructive) { studio.setBackground() } label: {
-          Label("背景画像を削除", systemImage: "trash").frame(minWidth: floating ? 44 : nil, minHeight: floating ? 44 : nil)
-        }
-      }
-    }.disabled(studio.backgroundBusy)
-  }
-}
 
 private struct AppDocument: View {
   let resource: String

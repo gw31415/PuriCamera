@@ -16,6 +16,9 @@ struct InputFrame {
   /// Per-frame provenance only. The personal calibration stays on the phone.
   var personalJaw = false
   var measuredGaze = false
+  var visibility: Float = 1
+  var faceMissing = false
+  var mouthCover: Float = 0
 }
 
 func microseconds(_ seconds: Double) -> Int64 { Int64(seconds * 1e6) }
@@ -75,6 +78,9 @@ struct WireInput: Codable {
   var audioSource: String?
   var personalJaw: Bool?
   var measuredGaze: Bool?
+  var visibility: Float?
+  var faceMissing: Bool?
+  var mouthCover: Float?
 
   /// Far beyond any uptime, and small enough that sums of times cannot overflow.
   private static let timeRange: ClosedRange<Int64> = 0...(1 << 53)
@@ -92,6 +98,9 @@ struct WireInput: Codable {
     audioEpoch = input.audioEpoch
     audioSource = input.audioSource
     personalJaw = input.personalJaw ? true : nil
+    visibility = input.visibility < 1 ? input.visibility : nil
+    mouthCover = input.mouthCover > 0 ? input.mouthCover : nil
+    faceMissing = input.faceMissing ? true : nil
     measuredGaze = input.measuredGaze ? true : nil
     var bits = [UInt8](repeating: 0, count: (table.count + 7) / 8)
     var values = [Float](), confidence = [Float]()
@@ -120,6 +129,9 @@ struct WireInput: Codable {
       sessionID: source, epoch: epoch, sequence: sequence, captureTime: capture, duration: duration,
       faceTime: face, values: [:], confidence: [:], audioEpoch: audioEpoch, audioSource: audioSource,
       personalJaw: personalJaw == true && face != nil, measuredGaze: measuredGaze == true && face != nil)
+    frame.visibility = min(1, max(0, visibility ?? 1))
+    frame.mouthCover = min(1, max(0, mouthCover ?? 0))
+    frame.faceMissing = faceMissing == true && face == nil
     var column = 0
     for (i, id) in table.enumerated() where bits[i / 8] & (1 << (i % 8)) != 0 {
       if let v = validate(id, values[column]), (0...1).contains(confidence[column]) {

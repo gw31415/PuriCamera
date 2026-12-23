@@ -1,10 +1,14 @@
 # Windows 11 と iPhone の接続設計案
 
-対象は USB と同一 LAN。PC は Ethernet でもよい。ルーターなしの直接通信、WAN、PC 描画、設定同期は対象外。iPhone の更新を前提にする。
+対象は USB と同一 LAN。PC は Ethernet でもよい。ルーターなしの直接通信、WAN、設定同期は対象外。iPhone の更新を前提にする。
 
-## build 39 の実装と設計との差分
+## 複数PC対応版の実装と設計との差分
 
-- iPhone は設定で配信先を選択する。既存の Mac の Keychain アカウント peer と Windows 用 windows.peer.v1 を独立させた。同時配信は行わない。Windows は登録時に両者の videoVersion=1 を必須とし、導出ラベルに windows. を追加した。従来の Mac は変更なし。
+- 開発版では prepare の videoVersion=2 で PURW バイナリ映像を要求。iPhone の PC ごとの許可がある場合に限り、選択中かつ確定済みの経路で MOC、背景、テクスチャを 48 KiB ごとに確認応答付きで送信する。パス名は送らない。Windows はメモリ内で Purism Core と Direct3D 11 を初期化し、assetReady の後に完全なパラメータを受け取る。読み込み失敗時や処理負荷が続いた場合は映像を使用する。Windows は TCP/TLS を使用する。
+
+- iPhone の登録用リスナーは Mac 用 TCP 49723 と Windows 用 TCP 49724。登録時の鍵と照合番号の導出は OS ごとに分離する。既存の2つの鍵は初回起動時に複数台用の Keychain 項目へ移す。
+- 配信ポートは登録鍵で「PuriCamera.port.v1」の HMAC-SHA256 を計算し、先頭2バイトをビッグエンディアンで読み、28000 で割った余りに 20000 を加える。ポート自体に認証の役割はない。TLS 認証後、PC は offer で経路と仮想カメラの需要を伝える。seq=0 は通話アプリが使用中、1 は未使用。standby 中は2秒間隔で再通知する。selected が届くまで videoHello や prepare を送信しない。
+- 自動選択の単位は登録ID。1台にだけ許可し、その端末内のUSBとLANの経路切り替えは許容する。待機中のPCは設定同期にも参加しない。
 - Windows の広告は _puriwin._tcp で分離し、PuriPhone- に続く UUID の UTF-8 文字列を HMAC-SHA256 で照合する。探索用鍵は登録鍵による PuriCamera.discovery.v1 の HMAC-SHA256。TXT の proof は Base64 形式。IPv4 のみで、USB はローカル usbmux サービスの ListDevices と Connect を直接利用する。複数台での登録は対象だけに絞る。USB の送信先はサービスの接続ハンドルで区別する。
 - 現行の Windows 実装は C++20、Win32、OpenSSL、Windows DNS-SD、Media Foundation と Direct3D 11 を使用する。受信アプリと仮想カメラ DLL はセッションごとの名前付きパイプで NV12 を受け渡す。プレビューとカメラ利用を監視し、どちらも停止中なら pause を送る。経路切替は復号済み候補フレームと iPhone の ack を基準とし、カメラソースによる公開完了までは確認していない。
 - 以下は当初の目標仕様。実装との差異には上記が優先する。Windows 実機での検証は未実施。Scripts/check-windows は C++ の構文・型検査。旧 Python 版は Tools/WindowsReference に隔離し、Scripts/check-windows-reference で従来の相互運用テストを再現できる。
@@ -12,14 +16,14 @@
 ## 初回登録
 
 - 配信経路と登録経路は別設定。Apple Devices のサービスと信頼済みデータケーブルを使い、libusbmuxd で USB 接続の端末だけを列挙して端末 ID を指定する。登録の自動は USB 1 台を優先。複数なら選択を求める。未接続なら LAN。USB 選択後に失敗しても無線へ黙って切り替えない。
-- iPhone で登録画面を開いた時だけ TCP 49723。LAN は DNS-SD で _puricamera._tcp の登録用広告を選び、配信用と区別する。複数候補は選択。端末名や IP を本人確認に使わない。
+- iPhone で登録画面を開いた時だけ TCP 49724。LAN は DNS-SD で _puriwin._tcp の登録用広告を選び、配信用と区別する。複数候補は選択。端末名や IP を本人確認に使わない。
 - Shared/Enrollment.swift の Introduction とパケット順を両側のテストで固定。iPhone の登録用 commitKey に任意の videoVersion=1 を追加。Windows は欠落・非対応なら approve 前に中止し、両端の既存鍵を保持して更新案内を出す。6 桁を両画面で照合し双方承認。互換のため Windows も Mac confirmed を保持。鍵は Windows のユーザー別 DPAPI で保護。鍵・照合番号は記録しない。同じ種類の端末の再登録時だけ旧鍵を置き換え、承認送信前の取消時は保持。保存の片側失敗は再登録を案内。登録成功と配信接続成功を別表示する。
-- 配信は両経路とも TCP 49722、既存 TLS 1.2 PSK（PuriCamera1、0x00A8）。平文への降格なし。認証失敗では鍵を消さない。登録変更時は新旧全接続と保留中の処理を破棄する。
+- 配信は両経路とも登録ごとのTCPポート、既存 TLS 1.2 PSK（PuriCamera1、0x00A8）。平文への降格なし。認証失敗では鍵を消さない。登録変更時は新旧全接続と保留中の処理を破棄する。
 
 ## 映像専用の追加仕様
 
-- TLS 後に新しい videoHello / videoWelcome で版 1 を双方確認してから prepare。旧版や無応答は更新案内で終了。既存 Mac は従来手順。新規接続ごとに UUID。Shared/Link.swift の必須フィールドを含む JSON、4 バイト BE 長、上限 4 MiB を踏襲。
-- iPhone は接続単位でモード固定。phone=true、automaticRender=false、USB フラグは実経路。モデル一致確認を映像専用時だけ省略。extras を偽装しない。Studio.attach とマイク、モデル、設定の送受信を禁止し、受信も許可した制御だけ。Phone/Phone.swift の描画結果を Shared/Codec.swift 通りに復元し、SPS/PPS と長さ付き NAL を Annex B に変換。破損入力は出力しない。
+- TLS 後に新しい videoHello / videoWelcome で版 1 を双方確認してから prepare。旧版や無応答は更新案内で終了。Macもofferから開始する。新規接続ごとに UUID。Shared/Link.swift の必須フィールドを含む JSON、4 バイト BE 長、上限 4 MiB を踏襲。
+- 旧版 v1 のみ、iPhone は接続単位でモード固定。phone=true、automaticRender=false、USB フラグは実経路。モデル一致確認を映像専用時だけ省略。extras を偽装しない。Studio.attach とマイク、モデル、設定の送受信を禁止し、受信も許可した制御だけ。Phone/Phone.swift の描画結果を Shared/Codec.swift 通りに復元し、SPS/PPS と長さ付き NAL を Annex B に変換。破損入力は出力しない。
 
 ## 経路制御
 

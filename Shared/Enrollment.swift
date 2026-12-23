@@ -37,7 +37,14 @@ final class Introduction {
   private(set) var check: String?
   private(set) var approved = false, peerApproved = false
   var delivered = false
-  let desktop: Desktop
+  var previousProof: Data?
+  // Bind a replacement to this pairing only. A name or IP never proves identity.
+  static func replacementProof(old: String, new: String) -> Data? {
+    guard let key = Data(base64Encoded: old), key.count == 16 else { return nil }
+    return Data(HMAC<SHA256>.authenticationCode(for: Data(("PuriCamera.replace.v1." + new).utf8),
+      using: SymmetricKey(data: key)))
+  }
+  var desktop: Desktop
   init(phone: Bool, desktop: Desktop = .mac) {
     self.phone = phone
     self.desktop = desktop
@@ -109,7 +116,8 @@ final class Enrollment: ObservableObject {
   var beginRegistration: (() -> Void)?
   var cancelled: (() -> Void)?
   var finished: ((String) -> Void)?
-  private var browser: NWBrowser?, listener: NWListener?, link: Link?
+  private var browser: NWBrowser?, link: Link?
+  private var listeners = [NWListener]()
   static let pairingPort: NWEndpoint.Port = 49723
   #if os(macOS)
     @Published var pairingRoute = Route.auto
@@ -144,33 +152,38 @@ final class Enrollment: ObservableObject {
         let intro = Introduction(phone: false)
       #endif
       self.attempt = intro
-      let params = NWParameters.tcp
-      params.includePeerToPeer = self.desktop == .mac
       #if os(macOS)
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
         params.requiredInterfaceType = .wifi
-      #else
-        params.prohibitedInterfaceTypes = [.cellular]
-        params.allowLocalEndpointReuse = true
       #endif
       #if os(iOS)
         do {
-          let l = try NWListener(using: params, on: Self.pairingPort)
-          self.listener = l
-          l.service = NWListener.Service(
-            name: Self.prefix + String(UUID().uuidString.prefix(8)), type: self.type)
-          l.newConnectionHandler = { [weak self] c in
-            guard let self, self.attempt === intro, self.link == nil else {
-              c.cancel()
-              return
+          for platform in Desktop.allCases {
+            let options = NWParameters.tcp
+            options.includePeerToPeer = platform == .mac
+            options.prohibitedInterfaceTypes = [.cellular]
+            options.allowLocalEndpointReuse = true
+            let l = try NWListener(using: options, on: platform == .mac ? Self.pairingPort : 49724)
+            listeners.append(l)
+            l.service = NWListener.Service(
+              name: Self.prefix + String(UUID().uuidString.prefix(8)), type: platform.discovery)
+            l.newConnectionHandler = { [weak self] c in
+              guard let self, self.attempt === intro, self.link == nil else {
+                c.cancel()
+                return
+              }
+              intro.desktop = platform
+              DispatchQueue.main.async { self.desktop = platform }
+              self.attach(c, intro)
             }
-            self.attach(c, intro)
-          }
-          l.stateUpdateHandler = { [weak self] state in
-            if case .failed(let e) = state {
-              self?.end(intro, "端末の検出に失敗しました（" + String(describing: e) + "）")
+            l.stateUpdateHandler = { [weak self] state in
+              if case .failed(let e) = state {
+                self?.end(intro, "端末の検出に失敗しました（" + String(describing: e) + "）")
+              }
             }
+            l.start(queue: work)
           }
-          l.start(queue: work)
         } catch {
           self.end(intro, error.localizedDescription)
           return
@@ -268,7 +281,7 @@ final class Enrollment: ObservableObject {
         switch p.kind {
         case "commitKey" where i.commitment == nil:
           guard p.videoVersion == (i.desktop == .windows ? 1 : nil) else {
-            throw Failure("両端末で同じ種類の配信先を選んでください")
+            throw Failure("PCとiPhoneのアプリを更新してください")
           }
           i.commitment = bytes
           l.send(Packet(kind: "reveal", image: i.pub))
@@ -277,10 +290,11 @@ final class Enrollment: ObservableObject {
           let value = i.check ?? ""
           DispatchQueue.main.async {
             self.digits = value
-            self.note = "iPhoneと\(i.desktop.rawValue)に同じ番号が表示されたら「番号が同じです」を押してください。"
+            self.note = "両方の端末で番号が一致することを確認してください。"
           }
         case "approve":
           try i.accept(bytes)
+          i.previousProof = p.previousProof
           self.complete(i)
         default: throw Failure("ペアリングの手順が一致しません")
         }
@@ -294,7 +308,14 @@ final class Enrollment: ObservableObject {
     note = "もう一方の端末でも番号を確認してください"
     work.async { [self] in
       guard let i = self.attempt, let bytes = i.approve(), let l = self.link else { return }
-      l.send(Packet(kind: "approve", image: bytes)) { [weak self] in
+      var packet = Packet(kind: "approve", image: bytes)
+      #if os(macOS)
+        if let key = i.secret {
+          let next = key.withUnsafeBytes { Data($0).base64EncodedString() }
+          packet.previousProof = Introduction.replacementProof(old: Pair.load(), new: next)
+        }
+      #endif
+      l.send(packet) { [weak self] in
         i.delivered = true
         self?.complete(i)
       }
@@ -303,7 +324,15 @@ final class Enrollment: ObservableObject {
   private func complete(_ i: Introduction) {
     guard attempt === i, i.delivered, let value = i.result else { return }
     do {
-      try Pair.save(value, for: i.desktop)
+      #if os(iOS)
+        var computers = try Computers.load()
+        var computer = Computer(desktop: i.desktop, code: value)
+        if i.desktop == .windows { computer.windowsRendering = true }
+        try computers.add(computer, proof: i.previousProof)
+        try computers.save()
+      #else
+        try Pair.save(value, for: i.desktop)
+      #endif
       end(i, "ペアリング済み", value)
     } catch { end(i, error.localizedDescription) }
   }
@@ -317,9 +346,9 @@ final class Enrollment: ObservableObject {
       localPort = nil
     #endif
     browser?.cancel()
-    listener?.cancel()
+    listeners.forEach { $0.cancel() }
     browser = nil
-    listener = nil
+    listeners.removeAll()
     link?.closed = nil
     link?.close()
     link = nil
@@ -356,13 +385,24 @@ struct PairControls: View {
           ).monospacedDigit().font(.caption)
         }
         Text(flow.note).font(.caption)
+        #if os(iOS)
+          if !flow.digits.isEmpty && !flow.approved {
+            Text("この\(flow.desktop.rawValue)で描画するため、今後の接続時も選択中のモデル、背景画像、顔の動きを送ります。転送できる素材だけをお使いください。")
+            if flow.desktop == .mac {
+              Text("設定や校正・学習の統計値も同期します。").font(.caption)
+            }
+            Button("番号を確認して送信を許可") { flow.confirm() }.buttonStyle(.borderedProminent)
+          }
+        #endif
         HStack {
-          if !flow.digits.isEmpty && !flow.approved { Button("番号が同じです") { flow.confirm() } }
+          #if os(macOS)
+            if !flow.digits.isEmpty && !flow.approved { Button("番号が同じです") { flow.confirm() } }
+          #endif
           Button("キャンセル") { flow.cancel() }.disabled(flow.approved)
         }.buttonStyle(.bordered)
       } else {
         if saved.isEmpty {
-          Text("iPhoneとPCをUSBデータケーブルまたは同じネットワークで接続します。iPhoneの設定で配信先を選び、両方のPuriCameraで「ペアリング」を押してください。番号が一致した場合だけ、両方で承認します。")
+          Text("iPhoneとPCをUSBデータケーブルまたは同じネットワークで接続します。iPhoneで「PCを追加」、PCで「ペアリング」を押してください。番号が一致した場合だけ、両方で承認します。")
             .font(.callout)
         }
         #if os(macOS)
@@ -376,7 +416,11 @@ struct PairControls: View {
         if !saved.isEmpty { Text("ペアリング済み・" + Pair.label(saved)).font(.caption.monospaced()) }
         if !flow.note.isEmpty { Text(flow.note).font(.caption) }
         HStack {
-          Button(saved.isEmpty ? "ペアリング" : "再ペアリング") { flow.begin() }
+          #if os(iOS)
+            Button("PCを追加", systemImage: "plus") { flow.begin() }
+          #else
+            Button(saved.isEmpty ? "ペアリング" : "再ペアリング") { flow.begin() }
+          #endif
           if !saved.isEmpty { Button("ペアリングを解除", role: .destructive) { confirmRemoval = true } }
         }.buttonStyle(.bordered)
       }

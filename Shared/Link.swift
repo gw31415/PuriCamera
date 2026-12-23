@@ -4,7 +4,6 @@ import Network
 import Security
 
 let work = DispatchQueue(label: "dev.amas.PuriCamera.session", qos: .userInitiated)
-let port: NWEndpoint.Port = 49722
 let service = "_puricamera._tcp"
 // Only elapsed time since this app started timing events may reach the peer.
 #if os(iOS)
@@ -17,12 +16,24 @@ let service = "_puricamera._tcp"
   func now() -> Double { ProcessInfo.processInfo.systemUptime }
 #endif
 let windowsService = "_puriwin._tcp"
-enum Desktop: String, CaseIterable {
+enum Desktop: String, Codable, CaseIterable {
   case mac = "Mac", windows = "Windows"
   var account: String { self == .mac ? "peer" : "windows.peer.v1" }
   var discovery: String { self == .mac ? service : windowsService }
 }
 enum Pair {
+  // Routing only. Each listener still requires its own TLS pre-shared key.
+  static func streamPort(_ code: String) -> UInt16 {
+    let tag = HMAC<SHA256>.authenticationCode(for: Data("PuriCamera.port.v1".utf8),
+      using: SymmetricKey(data: Data(base64Encoded: code)!))
+    return 20000 + tag.withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).bigEndian % 28000 }
+  }
+  static func macService(_ code: String, nonce: String) -> String {
+    let tag = HMAC<SHA256>.authenticationCode(for: Data(("PuriCamera.mac.v1." + nonce).utf8),
+      using: SymmetricKey(data: Data(base64Encoded: code)!))
+    return "PuriPhone-" + nonce + "-" + tag.prefix(8).map { String(format: "%02x", $0) }.joined()
+  }
+
   static func query(_ desktop: Desktop) -> [String: Any] { [
     kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: desktop.account,
     kSecAttrService as String: "dev.amas.PuriCamera.v1",
@@ -81,6 +92,12 @@ struct RenderHealth: Codable {
   var conserving: Bool { lowPower || (battery.map { $0 <= 20 } ?? false) }
 }
 
+struct VideoOptions: Codable, Equatable {
+  var quality = 0
+  var hevc = false
+  var intra = false
+  var bitrate: Int { [1: 3000000, 2: 5000000, 3: 2000000][quality] ?? 4000000 }
+}
 struct Packet: Codable {
   var kind: String
   var id = UUID()
@@ -103,6 +120,13 @@ struct Packet: Codable {
   var videoSession: UUID?
   var usage: UUID?
   var operation: UInt64?
+  var visibility: Float?
+  var previousProof: Data?
+  var videoOptions: VideoOptions?
+  var captured: Int64?
+  var timings: [UInt32]?
+  var arrival: Double?
+  var datagram: Bool?
 }
 final class Link {
   let c: NWConnection
@@ -114,6 +138,9 @@ final class Link {
   private var sending = Set<String>()
   private var newest = [String: Packet]()
   var busy = false, dead = false
+  lazy var realtime = Realtime(self)
+  var nativeAllowed = false
+  var receivedBytes = 0
   var last = now()
   init(_ c: NWConnection) { self.c = c }
   func start() {
@@ -130,9 +157,36 @@ final class Link {
     }
     c.start(queue: work)
   }
+  // Only bulk payloads may cross the auxiliary authenticated channel.
+  private static let bulkKinds: Set<String> = ["modelData", "backgroundData", "studio", "modify", "asset"]
+  private var bulk: Link?
+  private(set) var bulkReady = false
+  func dropBulk() { bulk?.close() }
+  func bindBulk(_ channel: Link, id: UUID, server: Bool, started: Bool = false) {
+    guard !dead, bulk == nil else { channel.close(); return }
+    bulk = channel
+    bulkReady = server
+    channel.packet = { [weak self, weak channel] p in
+      guard let self, let channel, self.bulk === channel else { return }
+      if !self.bulkReady && p.kind == "bulkReady" && p.id == id {
+        self.bulkReady = true
+      } else if self.bulkReady && Self.bulkKinds.contains(p.kind) {
+        self.packet?(p)
+      } else { channel.close() }
+    }
+    channel.closed = { [weak self] _ in self?.bulk = nil; self?.bulkReady = false }
+    if started { channel.read(4,true) }
+    if server { channel.send(Packet(kind:"bulkReady",id:id)) }
+    else if !started {
+      channel.opened = { [weak channel] in channel?.send(Packet(kind:"bulk",id:id)) }
+      channel.start()
+    }
+  }
   func close(_ reason: String = "切断") {
     guard !dead else { return }
     dead = true
+    realtime.stop()
+    bulk?.close()
     c.cancel()
     let f = closed
     closed = nil
@@ -141,11 +195,16 @@ final class Link {
     f?(reason)
   }
   func send(_ p: Packet, sent: (() -> Void)? = nil) {
+    if bulkReady, let bulk, Self.bulkKinds.contains(p.kind) {
+      bulk.send(p, sent: sent)
+      return
+    }
     if sending.contains(p.kind) {
       newest[p.kind] = p
       return
     }
-    guard !dead, let bytes = try? JSONEncoder().encode(p), bytes.count <= 4_194_304 else { return }
+    guard !dead, let bytes = try? MediaWire.encode(p), bytes.count <= 4_194_304 else { return }
+    if sent == nil && realtime.send(p,bytes) { return }
     var n = UInt32(bytes.count).bigEndian
     let kind = p.kind
     let latest = Self.latestOnly.contains(kind)
@@ -181,12 +240,14 @@ final class Link {
         }
         self.read(n, false)
       } else {
-        guard let p = try? JSONDecoder().decode(Packet.self, from: data) else {
+        guard let p = try? MediaWire.decode(data) else {
           self.close()
           return
         }
         self.last = now()
-        self.packet?(p)
+        self.receivedBytes = size + 4
+        if p.kind == "mediaAck" || p.kind == "mediaOK" { self.realtime.feedback(p) }
+        else { self.packet?(p) }
         if !self.dead { self.read(4, true) }
       }
     }

@@ -973,6 +973,67 @@ do {
   check(poisoned.filter { $0.key != "ParamAngleZ" }.values.allSatisfy(\.isFinite),"a non-finite sample does not poison the chain")
 }
 
+// Loss presentation does not create fresh camera samples.
+do {
+  let s = ExpressionSettings()
+  let turned = face(["ParamAngleX": 20])
+  let straight = face()
+  func missing(_ t: Double) -> InputFrame {
+    var f = frame(t, [:], face: false)
+    f.faceMissing = true
+    return f
+  }
+  let grin = face(["arkit.mouthSmileLeft": 0.8, "arkit.mouthSmileRight": 0.8, "arkit.jawOpen": 0.6,
+                   "arkit.eyeBlinkLeft": 1, "arkit.eyeBlinkRight": 1, "arkit.browInnerUp": 0.5])
+  for cup in [false, true] {
+    var bridge = ExpressionEngine()
+    bridge.evaluate(frame(0, grin), s)
+    let smile = bridge.output.values["ParamMouthForm"]!
+    let end = cup ? 180 : 100
+    for i in 1...end {
+      var m = missing(Double(i) / 30)
+      if cup && i == 1 { m.mouthCover = 1 }
+      bridge.evaluate(m, s)
+    }
+    check(smile > 0 && near(bridge.output.values["ParamMouthForm"]!, smile), "smile survives temporary cover")
+    check(bridge.output.values["ParamEyeLOpen"]! > 0.7 && bridge.output.values["ParamMouthOpenY"]! < 0.01 && (bridge.output.values["face.jawOpen"] ?? 0) < 0.01,
+      "blink and syllable finish during cover")
+    for i in 1...2 {
+      bridge.evaluate(frame(Double(end + i) / 30, straight), s)
+      check(near(bridge.output.values["ParamMouthForm"]!, smile), "ignore neutral reacquisition frames")
+    }
+    for i in 3...16 { bridge.evaluate(frame(Double(end + i) / 30, grin), s) }
+    check(near(bridge.output.values["ParamMouthForm"]!, smile, 0.02), "return directly to the live smile")
+  }
+  var e = ExpressionEngine()
+  e.evaluate(frame(0, turned), s)
+  for i in 1...9 { e.evaluate(missing(Double(i) / 30), s) }
+  check(e.output.faceWeight == 1, "hold an explicit short obstruction")
+  e.evaluate(frame(0.33, straight), s)
+  check(e.output.faceWeight == 1, "no loss of face influence on brief return")
+  for i in 11...25 {
+    let t = Double(i) / 30
+    e.evaluate(i % 2 == 0 ? frame(t, straight) : missing(t), s)
+  }
+  let angle = e.output.values["ParamAngleX"] ?? -1
+  check(angle > 0 && angle < 18, "alternating detection progresses without jumping")
+  for i in 26...230 { e.evaluate(missing(Double(i) / 30), s) }
+  check(e.output.faceWeight == 0, "prolonged loss relaxes fully")
+  var immediate = TrackingOptions()
+  immediate.smoothReturn = false
+  e.evaluate(frame(8, turned), s, tracking: immediate)
+  check(e.output.faceWeight == 1, "return option off")
+  immediate.holdOcclusion = false
+  immediate.relax = false
+  e.evaluate(missing(8.04), s, tracking: immediate)
+  check(e.output.faceWeight == 0, "disable hold and gradual relaxation")
+  var leaving = missing(8.4)
+  leaving.visibility = 0.9
+  e.evaluate(leaving, s, tracking: immediate)
+  check(e.output.faceWeight == 0, "fade never rewinds a pose when hold is off")
+  let wire = WireInput(missing(3), session: UUID(), model: "m", revision: UUID(), table: [])
+  check(wire.frame(table: [], validate: { _, v in v })?.faceMissing == true, "explicit loss reaches preview")
+}
 if failures > 0 {
   print("\(failures) of \(checks) checks failed")
   exit(1)

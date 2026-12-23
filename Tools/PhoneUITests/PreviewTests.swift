@@ -88,18 +88,41 @@ import XCTest
       XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
+    func testModelBackgroundGallery() {
+      let background = app.buttons["背景画像"].firstMatch
+      XCTAssertTrue(background.waitForExistence(timeout: 15))
+      XCTAssertFalse(app.buttons["写真から選択"].exists)
+      background.tap()
+      XCTAssertTrue(app.buttons["ファイルから選択"].waitForExistence(timeout: 10))
+      XCTAssertTrue(app.staticTexts["このモデルに追加"].exists)
+      app.buttons["閉じる"].firstMatch.tap()
+      app.buttons["設定"].firstMatch.tap()
+      XCTAssertTrue(app.staticTexts["モデルと背景"].waitForExistence(timeout: 10))
+      app.buttons["settings-background"].firstMatch.tap()
+      XCTAssertTrue(app.buttons["ファイルから選択"].waitForExistence(timeout: 10))
+    }
+
+    func testDesktopInstallGuide() {
+      app.buttons["PCとペアリング"].firstMatch.tap()
+      XCTAssertTrue(app.buttons["PCを追加"].firstMatch.waitForExistence(timeout: 10))
+      XCTAssertFalse(app.staticTexts["配信先"].exists)
+      app.buttons["PC版の入れ方"].firstMatch.tap()
+      XCTAssertTrue(app.navigationBars["PC版の入れ方"].waitForExistence(timeout: 5))
+      XCTAssertTrue(app.buttons["PC版の入手先を共有"].exists)
+    }
+
     func testStandalonePreviewWithoutPairing() {
       // Simulator has no TrueDepth camera. Its error confirms preview started automatically.
       let reason = app.staticTexts["顔追跡が利用できません"].firstMatch
       XCTAssertTrue(reason.waitForExistence(timeout: 10))
       XCTAssertTrue(app.buttons["正面を再設定"].exists)
-      XCTAssertTrue(app.buttons["ペアリング"].exists)
+      XCTAssertTrue(app.buttons["PCとペアリング"].exists)
       capture("standalone")
       app.buttons["プレビューを一時停止"].tap()
       let play = app.buttons["プレビューを再生"]
       XCTAssertTrue(play.waitForExistence(timeout: 5))
       XCTAssertTrue(reason.waitForNonExistence(timeout: 5))
-      play.tap()
+      app.buttons["プレビューを再開"].tap()
       XCTAssertTrue(reason.waitForExistence(timeout: 5))
       app.buttons["設定"].tap()
       let close = app.buttons["閉じる"].firstMatch
@@ -284,7 +307,7 @@ import XCTest
       }
       device.orientation = .landscapeLeft
       app.launch()
-      XCTAssertTrue(app.buttons["ペアリング"].firstMatch.waitForExistence(timeout: 10))
+      XCTAssertTrue(app.buttons["PCとペアリング"].firstMatch.waitForExistence(timeout: 10))
       capture("home")
       open("表情")
       reveal(app.buttons["下書きを破棄"])

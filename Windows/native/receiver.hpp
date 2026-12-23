@@ -2,6 +2,7 @@
 #include <stop_token>
 #include "discovery.hpp"
 #include "video.hpp"
+#include "avatar.hpp"
 #include <future>
 
 namespace pc {
@@ -9,6 +10,10 @@ struct Route {
     Endpoint endpoint;
     unique_ptr<Connection> c;
     string session, usage;
+    int quality=0;
+    bool phoneOnly=false;
+    bool selected = false, standby = false, camera = false;
+    Clock::time_point nextOffer{};
     bool prepared = false, ready = false, wants = false;
     uint64_t operation = 0, ack = 0, sequence = 0;
     Clock::time_point opened = Clock::now(), ping{}, pong = opened, last = opened;
@@ -16,6 +21,43 @@ struct Route {
     Frame latest;
     explicit Route(Endpoint ep, const Bytes &key) : endpoint(ep), c(openPath(ep)) {
         c->secure(key);
+    }
+    mutex inboxLock;
+    deque<Json> inbox;
+    jthread bulkReader;
+    void startBulk() {
+        bulkReader=jthread([this, ep=endpoint, key=c->secret, id=c->id](stop_token stop) {
+            try {
+                auto path=openPath(ep);
+                stop_callback abort(stop,[fd=path->fd]{::shutdown(fd,SD_BOTH);});
+                path->secure(key);
+                path->id=id;
+                path->sendPacket("bulk");
+                auto reply=path->receive();
+                require(reply.at("kind")=="bulkReady" && reply.at("id")==id);
+                while(!stop.stop_requested()) {
+                    fd_set reads;
+                    FD_ZERO(&reads);
+                    FD_SET(path->fd,&reads);
+                    timeval delay{0,100000};
+                    if(!SSL_pending(path->ssl.get())) {
+                        int n=select(0,&reads,nullptr,nullptr,&delay);
+                        require(n>=0);
+                        if(!n) continue;
+                    }
+                    auto p=path->receive();
+                    require(p.at("id")==id && p.at("kind")=="asset");
+                    lock_guard guard(inboxLock);
+                    require(inbox.size()<4);
+                    inbox.push_back(std::move(p));
+                }
+            } catch(...) { /* The sender retries stalled transfers over the primary TLS link. */ }
+        });
+    }
+    void readBulk() {
+        deque<Json> items;
+        { lock_guard guard(inboxLock); items.swap(inbox); }
+        for(auto &p:items) if(p.at("videoSession")==session) asset(p);
     }
     void hello(const string &token) {
         session = token;
@@ -29,7 +71,90 @@ struct Route {
         fields["videoSession"] = session;
         c->sendPacket(kind, fields);
     }
+    string revision;
+    Bytes assets;
+    bool queued=false, nativeActive=false;
+    double drawCost=0;
+    bool backgroundEnabled=false;
+    unique_ptr<NativeAvatar> renderer;
+    future<unique_ptr<NativeAvatar>> loading;
+    string loadingRevision;
+    Clock::time_point cooldown{}, slow{};
+    void notify(const string &kind) {
+        send(kind,{{"hash",revision},{"usage",usage},{"seq",assets.size()}});
+    }
+    void asset(const Json &p) {
+        if(!wants || p.at("usage")!=usage) return;
+        size_t offset=p.at("seq"), total=p.at("operation");
+        if(!offset) {
+            assets.clear(); queued=false; backgroundEnabled=p.value("heat",0)==1;
+            revision=p.at("hash");
+            renderer.reset();
+            slow={}; cooldown={};
+        }
+        if(p.at("hash")!=revision || offset<assets.size()) return;
+        require(offset==assets.size() && total<=128u<<20);
+        auto chunk=decode(p.at("image"));
+        require(offset+chunk.size()<=total);
+        assets.insert(assets.end(),chunk.begin(),chunk.end());
+        if(assets.size()<total) { notify("assetNext"); return; }
+        queued=true;
+        beginLoad();
+    }
+    void beginLoad() {
+        if(!queued || loading.valid()) return;
+        queued=false;
+        loadingRevision=revision;
+        loading=async(launch::async,[data=std::move(assets)]() mutable {
+            auto hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            unique_ptr<NativeAvatar> result;
+            if(SUCCEEDED(hr)) {
+                try {
+                    result=make_unique<NativeAvatar>(std::move(data));
+                    result->factory.Reset();
+                    result->draw(vector<float>(csmGetParameterCount(result->model)),0);
+                } catch(...) { result.reset(); }
+                CoUninitialize();
+            }
+            return result;
+        });
+    }
+    void refreshNative() {
+        if(loading.valid() && loading.wait_for(0ms)==future_status::ready) {
+            auto next=loading.get();
+            if(wants && revision==loadingRevision) {
+                renderer=std::move(next);
+                notify(renderer?"assetReady":"assetFailed");
+            }
+        }
+        beginLoad();
+        if(renderer && cooldown!=Clock::time_point{} && Clock::now()>=cooldown) {
+            cooldown={};
+            notify("assetReady");
+        }
+    }
+    Frame nativeFrame(const Json &p) {
+        if(!renderer || p.at("hash")!=revision || cooldown!=Clock::time_point{}) return {};
+        try {
+            auto start=Clock::now();
+            auto result=renderer->draw(p.at("values").get<vector<float>>(),p.at("visibility"));
+            auto end=Clock::now();
+            drawCost=drawCost*0.8+chrono::duration<double,milli>(end-start).count()*0.2;
+            if(drawCost<27) slow={};
+            else if(slow==Clock::time_point{}) slow=start;
+            else if(end-slow>2s) {
+                cooldown=end+30s; slow={};
+                notify("assetBusy");
+            }
+            return result;
+        } catch(...) {
+            renderer.reset();
+            notify("assetFailed");
+            return {};
+        }
+    }
     void change(bool demand) {
+        revision.clear(); renderer.reset(); assets.clear(); queued=false; nativeActive=false;
         wants = demand;
         usage = uuid();
         last = Clock::now();
@@ -47,9 +172,19 @@ struct Route {
         operation = op;
         send("commit", {{"operation", op}});
     }
-    void service(bool demand) {
+    void service(bool demand, bool inCall) {
         auto now = Clock::now();
-        if (!prepared)
+        readBulk();
+        refreshNative();
+        if (camera != inCall || (!selected && now >= nextOffer)) {
+            camera = inCall;
+            c->sendPacket("offer", {{"mode", {{"phone", true}, {"usb", endpoint.usb}}},
+                                    {"seq", camera ? 0 : 1}});
+            nextOffer = now + 2s;
+        }
+        if (!selected)
+            require(now - pong < 7s, "selection");
+        else if (!prepared)
             require(now - opened < 3s, "hello");
         else {
             if (wants != demand)
@@ -60,6 +195,7 @@ struct Route {
             }
             require(now - pong < 3s && (!wants || now - last < 3s), "timeout");
         }
+        Json newest;
         for (int i = 0; i < 5; i++) {
             fd_set reads;
             FD_ZERO(&reads);
@@ -70,13 +206,27 @@ struct Route {
             auto p = c->receive();
             require(p.at("id") == c->id);
             auto kind = p.at("kind").get<string>();
+            if (!selected) {
+                pong = Clock::now();
+                if (kind == "standby") {
+                    standby = true;
+                    continue;
+                }
+                require(kind == "selected");
+                selected = true;
+                if(p.value("videoVersion",0)==2 && !phoneOnly) startBulk();
+                standby = false;
+                hello(session);
+                break;
+            }
             if (!prepared) {
                 require(kind == "videoWelcome" && p.at("videoVersion") == 1);
                 auto token = p.at("videoSession").get<string>();
                 require(token.size() == 36 && (session.empty() || token == session));
                 session = token;
                 change(demand);
-                send("prepare", {{"usage", usage},
+                send("prepare", {{"usage", usage}, {"videoVersion",2}, {"hash",phoneOnly?"video":"auto"},
+                                 {"videoOptions",{{"quality",quality},{"intra",true},{"hevc",false}}},
                                  {"automaticRender", false},
                                  {"seq", demand ? 0 : 1},
                                  {"mode", {{"phone", true}, {"usb", endpoint.usb}}}});
@@ -85,7 +235,8 @@ struct Route {
                 break;
             }
             require(p.at("videoSession") == session);
-            if (kind == "pong")
+            if (kind == "asset") asset(p);
+            else if (kind == "pong")
                 pong = Clock::now();
             else if (kind == "ready")
                 ready = true;
@@ -95,17 +246,27 @@ struct Route {
                 uint64_t n = p.at("seq");
                 if (n <= sequence)
                     continue;
-                if (!decoder)
-                    decoder = make_unique<Decoder>();
-                auto result = decoder->decodeFrame(annex(decode(p.at("image"))));
+                if(newest.is_null() || n>newest.at("seq").get<uint64_t>()) newest=std::move(p);
+            } else if (kind == "error")
+                throw runtime_error("render");
+        }
+        if(!newest.is_null()) {
+                const auto &p=newest;
+                uint64_t n=p.at("seq");
+                Frame result;
+                if(p.contains("visibility")) result=nativeFrame(p);
+                else {
+                    if(!decoder) decoder=make_unique<Decoder>();
+                    result=p.contains("binary")?decoder->decodeFrame(p.at("binary").get_binary()):
+                        decoder->decodeFrame(annex(decode(p.at("image"))));
+                }
                 if (!result.empty()) {
                     latest = std::move(result);
                     last = Clock::now();
                     sequence = n;
                     ready = true;
                 }
-            } else if (kind == "error")
-                throw runtime_error("render");
+                if(sequence==n) nativeActive=p.contains("visibility");
         }
     }
 };
@@ -114,7 +275,10 @@ enum Command { Nothing, Pair, Forget, Retry };
 struct Controller {
     HWND window = nullptr;
     Output output;
+    atomic<bool> nativeActive{false};
     atomic<bool> preview{false}, enabled{true};
+    atomic<int> quality{0};
+    atomic<bool> phoneOnly{false};
     atomic<int> mode{0}, command{Nothing};
     mutex statusLock;
     wstring status = L"起動中";
@@ -142,18 +306,20 @@ struct Controller {
         frozen = false;
         rollback = {};
         output.clear();
+        output.setBackground(nullptr);
+        nativeActive=false;
     }
     void failed(const Endpoint &ep, bool auth = false) {
         auto &[n, when] = failures[ep.identity];
         when =
-            auth ? Clock::time_point::max() : Clock::now() + chrono::seconds(min(10, 1 << min(4, n++)));
+            auth ? Clock::now() + 30s : Clock::now() + chrono::seconds(min(10, 1 << min(4, n++)));
         if (!ep.usb)
             lanFailures.push_back(Clock::now());
         if (!current)
             say(auth ? L"認証失敗。配信先を確認して再試行してください" : L"再接続中");
     }
     void registerPhone(stop_token stop) {
-        say(L"iPhoneの設定で配信先を「Windows」にして「ペアリング」を押してください");
+        say(L"iPhoneの設定で「PCを追加」を押してください");
         auto until = Clock::now() + 90s;
         while (!stop.stop_requested() && enabled && command == Nothing && Clock::now() < until) {
             this_thread::sleep_for(200ms);
@@ -181,7 +347,7 @@ struct Controller {
                                  L"\n\n一致したら両端末で承認してください。";
                 return MessageBoxW(window, prompt.c_str(), L"PuriCamera",
                                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES;
-            });
+            }, key);
             saveKey(fresh);
             key = std::move(fresh);
             say(L"ペアリング完了");
@@ -226,17 +392,19 @@ struct Controller {
         }
     }
     void tick() {
+        nativeActive=current && current->nativeActive;
         auto requested = output.demand.load();
-        bool demand = preview || (requested && GetTickCount64() - requested < 500);
+        bool inCall = requested && GetTickCount64() - requested < 500;
+        bool demand = preview || inCall;
         if (demand != lastDemand) {
-            if (candidate)
+            if (candidate && candidate->selected)
                 reject();
             output.clear();
             lastDemand = demand;
         }
         if (current) {
             try {
-                current->service(demand);
+                current->service(demand, inCall);
                 if (rollback != Clock::time_point{}) {
                     if (current->ack == current->operation)
                         rollback = {};
@@ -244,6 +412,7 @@ struct Controller {
                         require(Clock::now() < rollback);
                 }
                 if (!frozen && demand && !current->latest.empty() && current->sequence > published) {
+                    output.setBackground(current->renderer && current->backgroundEnabled ? &current->renderer->standby : nullptr);
                     output.publish(current->latest);
                     published = current->sequence;
                 }
@@ -261,7 +430,8 @@ struct Controller {
             try {
                 auto route = pending.get();
                 if (!discard) {
-                    route->hello(current ? current->session : "");
+                    route->quality=quality; route->phoneOnly=phoneOnly;
+                    route->session = current ? current->session : "";
                     candidate = std::move(route);
                     switchDeadline = Clock::now() + 6s;
                 }
@@ -273,7 +443,25 @@ struct Controller {
         if (candidate) {
             try {
                 auto &path = *candidate;
-                path.service(demand);
+                bool wasSelected = path.selected;
+                path.service(demand, inCall);
+                if (path.standby) {
+                    if (!current)
+                        say(L"iPhoneで接続先の選択を待っています");
+                    if (mode == 0 && !path.endpoint.usb && Clock::now() >= scanAt) {
+                        scanAt = Clock::now() + 500ms;
+                        for (auto &ep : Discovery::state().choices(mode, false, key)) {
+                            if (ep.usb && failures[ep.identity].second <= Clock::now()) {
+                                candidate.reset();
+                                scanAt = {};
+                                break;
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (!wasSelected && path.selected)
+                    switchDeadline = Clock::now() + 6s;
                 require(Clock::now() < switchDeadline);
                 if (path.ready && !path.operation) {
                     path.commit(++counter);
@@ -315,7 +503,7 @@ struct Controller {
             say(L"登録鍵を読み込めません");
         }
         int route = mode;
-        say(key.empty() ? L"USBまたは同一LANでiPhoneと接続し、両方で「ペアリング」を押してください" : L"iPhoneを探索中");
+        say(key.empty() ? L"USBまたは同一LANでiPhoneと接続し、iPhoneで「PCを追加」を押してください" : L"iPhoneを探索中");
         while (!stop.stop_requested()) {
             this_thread::sleep_for(5ms);
             try {
@@ -338,7 +526,7 @@ struct Controller {
                         continue;
                     }
                     say(!enabled      ? L"停止中"
-                        : key.empty() ? L"USBまたは同一LANでiPhoneと接続し、両方で「ペアリング」を押してください"
+                        : key.empty() ? L"USBまたは同一LANでiPhoneと接続し、iPhoneで「PCを追加」を押してください"
                                       : L"iPhoneを探索中");
                 }
                 if (!enabled || key.empty()) {

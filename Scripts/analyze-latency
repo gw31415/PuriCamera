@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Read the Debug build's unified log on stdin. Only join first presentations."""
+import re
+import sys
+
+frames, outputs = {}, {}
+for line in sys.stdin:
+    stage = re.search(r'PuriStage (\d+),([IPM]),([QT]),([0-9,-]+)', line)
+    if stage:
+        stamp, kind, path, values = stage.groups()
+        fields = list(map(int, values.split(',')))
+        if len(fields) == 8:
+            frames[stamp] = (kind, path, *fields)
+    output = re.search(r'PuriOut (\d+),(\d+)', line)
+    if output:
+        outputs.setdefault(output[1], int(output[2]))
+
+print('Mac submissions with clock calibration:', len(frames))
+print('Unmatched submissions (includes coalescing and missing logs):', len(frames.keys() - outputs.keys()))
+print('ms                 AR    pose  render  encode    link   queue  decode    CMIO   total')
+for name, kinds in [('phone', 'IP'), ('Mac', 'M')]:
+    rows = []
+    for stamp, (kind, path, size, ar, pose, render, encoded, arrival, queue, decode) in frames.items():
+        if kind not in kinds or stamp not in outputs:
+            continue
+        if name == 'phone' and not encoded:
+            continue
+        output = outputs[stamp]
+        rows.append((ar, pose-ar, render-pose, encoded-render, arrival-encoded,
+                     queue, decode, output, arrival+queue+decode+output))
+    if rows:
+        for pct in (50, 95):
+            values = [sorted(column)[len(rows)*pct//100] / 1000 for column in zip(*rows)]
+            print(f'{name:5} {len(rows):4} p{pct}', ''.join(f'{v:8.1f}' for v in values))
+if not frames.keys() & outputs.keys():
+    sys.exit('No matching camera output timestamps')

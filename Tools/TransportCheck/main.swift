@@ -12,6 +12,16 @@ func check(_ ok: Bool, _ name: String, line: UInt = #line) throws {
   checks += 1
   if !ok { throw CheckFailure(text: "line \(line): \(name)") }
 }
+var window = PeerWindow()
+try check(window.update(hasPeers: true, at: 1) == 0.4, "allow LAN to arrive")
+try check(window.update(hasPeers: true, at: 1.3) == nil, "do not extend the peer deadline")
+try check(window.waits(at: 1.39, lanAvailable: false, lanFailed: false), "defer peer only")
+try check(!window.waits(at: 1.39, lanAvailable: true, lanFailed: false), "LAN wins immediately")
+try check(!window.waits(at: 1.39, lanAvailable: false, lanFailed: true), "failed LAN permits peer")
+try check(!window.waits(at: 1.4, lanAvailable: false, lanFailed: false), "allow peer at deadline")
+try check(window.update(hasPeers: false, at: 2) == nil && window.update(hasPeers: true, at: 3) == 0.4,
+  "peer disappearance resets deadline")
+
 /// Polls state owned by `work` from the main thread.
 func wait(_ name: String, line: UInt = #line, _ condition: @escaping () -> Bool) throws {
   let deadline = Date().addingTimeInterval(10)
@@ -507,10 +517,46 @@ func checkRenderSelection() throws {
                                macHot: true, phoneHot: true), "avoid hot destination")
 }
 
+func checkDatagrams(_ net:Loopback) throws {
+  let payload = Data((0..<32000).map { UInt8(truncatingIfNeeded:$0) })
+  let chunks = Fragments.split(payload,lane:0,sequence:1)
+  var assembly = Fragments()
+  try check(assembly.accept(chunks[0],at:1) == nil, "partial")
+  try check(assembly.accept(chunks[0],at:1) == nil, "duplicate")
+  try check(assembly.accept(chunks[1],at:1.06) == nil, "expired")
+  let newer = Fragments.split(payload,lane:0,sequence:2)
+  try check(newer.reversed().compactMap { assembly.accept($0,at:2) } == [payload],"reverse order")
+  try check(chunks.compactMap { assembly.accept($0,at:2) }.isEmpty,"old frame")
+  let (client,server) = try net.pair()
+  var got = [Packet]()
+  work.sync {
+    client.packet = { [weak client] p in
+      if ["mediaPort","syncPort"].contains(p.kind) { client?.realtime.connect(p) }
+      else { got.append(p) }
+    }
+    server.realtime.listen()
+  }
+  try wait("QUIC ready") { client.realtime.acknowledged && server.realtime.acknowledged }
+  try wait("sync ready") { client.bulkReady && server.bulkReady }
+  work.sync {
+    server.send(Packet(kind:"modelData", image:payload))
+    server.send(Packet(kind:"frame",seq:1,image:payload,videoVersion:2))
+  }
+  try wait("concurrent streams") { got.count == 2 }
+  try check(work.sync { got.allSatisfy { $0.image == payload } },"QUIC payloads")
+  work.sync {
+    server.realtime.stop()
+    server.send(Packet(kind:"frame",seq:2,image:payload,videoVersion:2))
+  }
+  try wait("TLS fallback") { got.last?.seq == 2 }
+  work.sync { client.close(); server.close() }
+}
+
 var failed: String?
 do {
   try checkRenderSelection()
   try net.start()
+  try checkDatagrams(net)
   try checkQueues(net)
   try checkWire(net)
   try checkSampleRecovery(net)

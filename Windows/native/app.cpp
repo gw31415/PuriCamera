@@ -7,7 +7,7 @@ Controller controller;
 Preview preview;
 NOTIFYICONDATAW icon{};
 constexpr UINT trayEvent = WM_APP + 1, refresh = WM_APP + 2;
-enum Item { Show = 10, Enroll, Auto, Usb, Lan, Toggle, Rescan, Remove, Quit };
+enum Item { Show = 10, Enroll, Auto, Usb, Lan, Toggle, Rescan, Remove, Quit, PhoneGuide, RenderAuto, RenderPhone, Normal, Fast, Detail, Save };
 void toggle(HWND w, bool show) {
     controller.preview = show;
     ShowWindow(w, show ? SW_RESTORE : SW_HIDE);
@@ -27,8 +27,19 @@ HMENU controls(bool tray) {
         AppendMenuW(m, MF_STRING, Show,
                     controller.preview ? L"プレビューを閉じる" : L"プレビューを開く");
     AppendMenuW(m, MF_STRING, Enroll, L"iPhoneをペアリング…");
+    AppendMenuW(m, MF_STRING, PhoneGuide, L"iPhone版の入れ方…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | MF_DISABLED, 0, L"描画する端末：iPhone（固定）");
+    AppendMenuW(m, MF_STRING | MF_DISABLED, 0, controller.nativeActive ? L"描画する端末：Windows" : L"描画する端末：iPhone（自動）");
+    AppendMenuW(m, MF_STRING, RenderAuto, L"自動（許可済みならPC優先）");
+    AppendMenuW(m, MF_STRING, RenderPhone, L"iPhoneで描画");
+    CheckMenuRadioItem(m,RenderAuto,RenderPhone,controller.phoneOnly?RenderPhone:RenderAuto,MF_BYCOMMAND);
+    auto quality=CreatePopupMenu();
+    AppendMenuW(quality,MF_STRING,Normal,L"自動");
+    AppendMenuW(quality,MF_STRING,Fast,L"低遅延優先");
+    AppendMenuW(quality,MF_STRING,Detail,L"画質優先");
+    AppendMenuW(quality,MF_STRING,Save,L"省電力優先");
+    CheckMenuRadioItem(quality,Normal,Save,Normal+controller.quality.load(),MF_BYCOMMAND);
+    AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(quality),L"動作品質");
     AppendMenuW(m, MF_STRING, Auto, L"接続方法：自動（USB優先）");
     AppendMenuW(m, MF_STRING, Usb, L"USBのみ");
     AppendMenuW(m, MF_STRING, Lan, L"同一LANのみ");
@@ -87,9 +98,25 @@ LRESULT CALLBACK windowProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case Show:
             toggle(w, !controller.preview);
             break;
+        case PhoneGuide:
+            ShellExecuteW(w, L"open", L"https://github.com/gw31415/PuriCamera/blob/main/docs/development.md",
+                          nullptr, nullptr, SW_SHOWNORMAL);
+            break;
         case Enroll:
             controller.enabled = true;
             controller.command = Pair;
+            break;
+        case RenderAuto:
+        case RenderPhone:
+            controller.phoneOnly=LOWORD(wp)==RenderPhone;
+            controller.command=Retry;
+            break;
+        case Normal:
+        case Fast:
+        case Detail:
+        case Save:
+            controller.quality=LOWORD(wp)-Normal;
+            controller.command=Retry;
             break;
         case Auto:
         case Usb:
@@ -165,7 +192,7 @@ int run(HINSTANCE instance) {
             }
             vector<Endpoint> results;
             try {
-                results = devices(49722);
+                results = devices(0);
             } catch (...) {
             }
             {

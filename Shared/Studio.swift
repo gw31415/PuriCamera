@@ -30,7 +30,7 @@ final class Studio: ObservableObject {
     let studio = Studio()
     studio.versions =
       UserDefaults.standard.dictionary(forKey: "library.sync.v1") as? [String: UInt64] ?? [:]
-    studio.background = CameraBackground.current?.image
+    studio.openBackdrops()
     return studio
   }()
   // All mutable transport state is confined to work.
@@ -46,38 +46,17 @@ final class Studio: ObservableObject {
   #endif
   var versions = [String: UInt64]()
   var remoteCatalog: Catalog?
-  var sentBackground: UInt64?
+  var cameraBackdropChanged: (() -> Void)?
+  var backdrops: BackdropStore?
+  var renderedBackdrop: String?
+  var missingBackdrops = [String]()
+  var fetchingBackdrop: String?
   @Published var background: CGImage?
+  @Published var galleries = [String: BackdropSet]()
+  @Published var galleryUpdate = 0
   @Published var backgroundBusy = false
-
-  func setBackground(url: URL? = nil, data: Data? = nil) {
-    guard !backgroundBusy else { return }
-    backgroundBusy = true
-    DispatchQueue.global(qos: .userInitiated).async {
-      do {
-        let access = url?.startAccessingSecurityScopedResource() == true
-        defer { if access { url?.stopAccessingSecurityScopedResource() } }
-        let bytes = try url.map { try Data(contentsOf: $0, options: .mappedIfSafe) } ?? data
-        let image = try bytes.map(CameraBackground.prepare)
-        work.async {
-          do {
-            try self.storeBackground(image)
-            self.mark("background", deleted: image == nil)
-            self.announce()
-          } catch { self.report(error.localizedDescription) }
-          DispatchQueue.main.async { self.backgroundBusy = false }
-        }
-      } catch {
-        self.report(error.localizedDescription)
-        DispatchQueue.main.async { self.backgroundBusy = false }
-      }
-    }
-  }
-  func storeBackground(_ image: CameraBackground?) throws {
-    try CameraBackground.save(image)
-    CameraBackground.current = image
-    DispatchQueue.main.async { self.background = image?.image }
-  }
+  @Published var showingBackgrounds = false
+  @Published var droppedBackground: CropSource?
 
   @Published var syncID: String?
   @Published var syncProgress = 0.0
@@ -205,7 +184,8 @@ final class Studio: ObservableObject {
     failedModels.removeAll()
     catalogReady = false
     remoteCatalog = nil
-    sentBackground = nil
+    fetchingBackdrop = nil
+    missingBackdrops = []
     send = output
     self.session = output == nil ? nil : session
     negotiate(output == nil ? nil : peer)
@@ -216,10 +196,8 @@ final class Studio: ObservableObject {
     }
     // A missing peer means standalone. A connected legacy peer supports no estimates.
     #if os(iOS)
-      draftInference.reset()
       draftInference.configure(negotiated: output == nil ? nil : (negotiated?.outputs ?? [:]))
     #endif
-    Inference.shared.reset()
     Inference.shared.configure(negotiated: output == nil ? nil : (negotiated?.outputs ?? [:]))
     remoteWatching = false
     remoteIDs = []
@@ -254,6 +232,7 @@ final class Studio: ObservableObject {
       return
     }
     switch p.kind {
+    case "backgroundGet", "backgroundData": receiveBackdrop(p)
     case "centerStatus": DispatchQueue.main.async { self.centerStatus(p.seq) }
     case "studio":
       guard let bytes = p.image, let other = try? JSONDecoder().decode(Catalog.self, from: bytes)
@@ -369,7 +348,10 @@ final class Studio: ObservableObject {
       DispatchQueue.main.async { ExpressionDraft.shared.confirm(device) }
     }
     if let replacement { changed?(replacement) }
+    let changedExit = current.tracking?.fadeExit != p.tracking?.fadeExit
     current = p
+    if replacement != nil { refreshBackdrops() }
+    else if changedExit { cameraBackdropChanged?() }
     ProfileStore.save(p, .standard)
     return true
   }
@@ -455,6 +437,15 @@ final class Studio: ObservableObject {
         for item in moved { try? FileManager.default.moveItem(at: item.holding, to: item.place) }
         throw Failure("内蔵モデルに切り替えられないため、削除しませんでした")
       }
+    }
+    if var store = backdrops, let old = store.sets[id] {
+      var sets = store.sets
+      sets[id] = BackdropSet(revision: max(old.revision &+ 1, UInt64(Date().timeIntervalSince1970 * 2_000_000)))
+      do {
+        try store.commit(sets)
+        backdrops = store
+        refreshBackdrops()
+      } catch { report(error.localizedDescription) }
     }
     files.removeAll { $0.id == id }
     for item in moved { try? FileManager.default.removeItem(at: item.holding) }
@@ -558,12 +549,17 @@ final class Studio: ObservableObject {
   }
 }
 final class PreviewEngine: ObservableObject {
-  @Published var image: CGImage?
-  @Published var value = [String: Float]()
+  struct Frame {
+    let image: CGImage
+    let ids: [String: Int]
+    let values: [Float]
+  }
+  @Published private(set) var frame: Frame?
   let gpu = DispatchQueue(label: "puri.preview", qos: .userInitiated)
   let context = CIContext()
   var owner: UUID?, file: ModelFile?, profile = Profile(), busy = false
   var request = UUID()
+  var quality = 0
   var previewPose: PoseEngine?
   var renderer: Renderer?
   /// Changes whenever the drawn model does, so a GPU draw still in flight is dropped.
@@ -584,15 +580,15 @@ final class PreviewEngine: ObservableObject {
     configure(owner, next, draft, request: request)
   }
   func configure(_ id: UUID, _ f: ModelFile, _ draft: Profile, request: UUID) {
-    if owner != id || profile.model != draft.model || file?.manifest != f.manifest {
+    if previewPose == nil || profile.model != draft.model || file?.manifest != f.manifest {
       previewPose = try? PoseEngine(f)
       generation = UUID()
       gpu.async { self.renderer = nil }
       DispatchQueue.main.async {
-        self.image = nil
-        self.value = [:]
+        self.frame = nil
       }
     }
+    if owner != id { generation = UUID() }
     owner = id
     file = f
     profile = draft
@@ -600,14 +596,16 @@ final class PreviewEngine: ObservableObject {
   }
   func close() {
     owner = nil
-    file = nil
-    previewPose = nil
     generation = UUID()
-    DispatchQueue.main.async {
-      self.image = nil
-      self.value = [:]
+    let closed = generation
+    DispatchQueue.main.async { self.frame = nil }
+    // Settings and floating previews can exchange ownership in either order.
+    work.asyncAfter(deadline: .now() + .milliseconds(750)) { [weak self] in
+      guard let self, self.generation == closed, self.owner == nil else { return }
+      self.file = nil
+      self.previewPose = nil
+      self.gpu.async { self.renderer = nil }
     }
-    gpu.async { self.renderer = nil }
   }
   func draw(_ input: InputFrame, _ profile: Profile) {
     guard let owner, let file, let engine = previewPose else { return }
@@ -616,24 +614,28 @@ final class PreviewEngine: ObservableObject {
     busy = true
     let ticket = request
     let drawn = generation
+    #if os(macOS)
+    let priority = UserDefaults.standard.integer(forKey: "streamQuality")
+    #else
+    let priority = quality
+    #endif
     let background = CameraBackground.current
     gpu.async {
-      let result: (CGImage, [String: Float])? = autoreleasepool {
+      let result: Frame? = autoreleasepool {
         if self.renderer?.avatar.fingerprint != file.id {
-          self.renderer = try? Renderer(Avatar(file), preview: true)
+          self.renderer = try? Renderer(Avatar(file))
         }
-        guard let buffer = self.renderer?.draw(values, background: background) else { return nil }
+        guard let buffer = self.renderer?.draw(values, background: background, visibility: input.visibility, quality: priority) else { return nil }
         let ci = CIImage(cvPixelBuffer: buffer)
         guard let cg = self.context.createCGImage(ci, from: ci.extent) else { return nil }
-        return (cg, engine.avatar.ids.mapValues { values[$0] })
+        return Frame(image: cg, ids: engine.avatar.ids, values: values)
       }
       work.async {
         self.busy = false
         guard self.owner == owner, self.request == ticket, self.generation == drawn else { return }
         if let result {
           DispatchQueue.main.async {
-            self.image = result.0
-            self.value = result.1
+            self.frame = result
           }
         } else {
           Studio.shared.report("プレビューを生成できません")
@@ -650,7 +652,7 @@ final class PreviewEngine: ObservableObject {
 struct LibrarySync: Codable {
   var versions: [String: UInt64]
   var deleted: Set<String>
-  var background: Data?
+  var galleries: [String: BackdropSet]?
   var calibration: Data?
   var inference: InferenceOptions
   var voices: [String: Data]
@@ -685,13 +687,10 @@ extension Studio {
     for file in files where !file.bundled && versions[file.id] == nil {
       versions[file.id] = initialModel
     }
-    let revision = versions["background"] ?? 0
-    let data = revision == sentBackground ? nil : CameraBackground.current?.data
-    sentBackground = revision
     let removed = Set(
       versions.keys.filter { $0.hasPrefix("removed.") }.map { String($0.dropFirst(8)) })
     return LibrarySync(
-      versions: versions, deleted: removed, background: data,
+      versions: versions, deleted: removed, galleries: backdrops?.sets,
       calibration: Adaptation.shared.snapshot, inference: Inference.shared.options, voices: voices)
   }
 
@@ -726,18 +725,7 @@ extension Studio {
     {
       accept("profile")
     }
-    if newer("background") {
-      do {
-        if sync.deleted.contains("background") {
-          try storeBackground(nil)
-          accept("background")
-        } else if let bytes = sync.background, let image = CameraBackground(bytes) {
-          try storeBackground(image)
-          accept("background")
-        }
-        sentBackground = versions["background"]
-      } catch { report(error.localizedDescription) }
-    }
+    if let galleries = sync.galleries { mergeBackdrops(galleries) }
     if newer("personal"), let calibration = sync.calibration {
       guard Adaptation.shared.receive(calibration) else {
         report("個人校正を保存できませんでした")

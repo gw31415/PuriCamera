@@ -17,6 +17,8 @@ constexpr int INVALID_SOCKET = -1;
 #include <nlohmann/json.hpp>
 #include <memory>
 #include <functional>
+#include <bit>
+#include <cmath>
 namespace pc {
 using namespace std;
 using Json = nlohmann::json;
@@ -62,6 +64,66 @@ inline Bytes digest(const Bytes &value) {
     Bytes result(32);
     require(SHA256(value.data(), value.size(), result.data()));
     return result;
+}
+inline string uuidText(const unsigned char *p) {
+    string out;
+    for(int i=0;i<16;++i) {
+        if(i==4 || i==6 || i==8 || i==10) out+='-';
+        for(int x:{p[i]>>4,p[i]&15}) out+="0123456789ABCDEF"[x];
+    }
+    return out;
+}
+// The authenticated envelope preserves route, session and demand generation.
+inline Json windowsFrame(const string& s) {
+    require(s.size()>=136 && s.compare(76,4,"PUR2")==0);
+    auto b=reinterpret_cast<const unsigned char*>(s.data()+76);
+    auto read=[&](int i,int n) {
+        uint64_t v=0;
+        while(n--) v=(v<<8)|b[i++];
+        return v;
+    };
+    auto hash=read(28,2), count=read(32,2);
+    require(hash<=64 && count<=4096 && read(30,2)==0 && b[35]<=1);
+    size_t stride=b[35]?2:4;
+    size_t end=136+hash+stride*count;
+    require(end<=s.size());
+    Json p={{"kind","frame"},{"videoSession",s.substr(4,36)},{"usage",s.substr(40,36)},
+            {"id",uuidText(b+4)},{"seq",read(20,8)},{"hash",s.substr(136,hash)}};
+    if(count) {
+        require(end==s.size());
+        vector<float> values;
+        for(size_t j=0;j<count;++j) {
+            auto v=read(int(60+hash+stride*j),int(stride));
+            float f=stride==2?float(int16_t(v))/1024:bit_cast<float>(uint32_t(v));
+            require(isfinite(f));
+            values.push_back(f);
+        }
+        p["values"]=values;
+        p["visibility"]=bit_cast<float>(uint32_t(read(36,4)));
+    } else {
+        require(end+28<s.size() && s.compare(end,4,"V\x02\0\0",4)==0);
+        int base=int(end-76);
+        require(read(base+4,8)==0 && read(base+24,4)==0);
+        size_t a=read(base+12,4),v=read(base+16,4),n=read(base+20,4);
+        end+=28;
+        require(a && v && n && end+a+v+n==s.size());
+        Bytes out;
+        auto append=[&](size_t length) {
+            out.insert(out.end(),{0,0,0,1});
+            out.insert(out.end(),s.begin()+end,s.begin()+end+length);
+            end+=length;
+        };
+        append(a); append(v);
+        while(end<s.size()) {
+            require(end+4<=s.size());
+            auto length=read(int(end-76),4);
+            end+=4;
+            require(length && length<=s.size()-end);
+            append(length);
+        }
+        p["binary"]=Json::binary(std::move(out));
+    }
+    return p;
 }
 struct Connection {
     SOCKET fd;
@@ -125,9 +187,10 @@ struct Connection {
         require(n > 0 && n <= 4194304);
         string s(n, 0);
         transfer(false, s.data(), int(n));
+        if(ssl && s.compare(0,4,"PURW")==0) return windowsFrame(s);
         return Json::parse(s);
     }
-    Bytes pair(function<bool(string)> confirm) {
+    Bytes pair(function<bool(string)> confirm, const Bytes &previous = {}) {
         unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> local(
             EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"), EVP_PKEY_free);
         Bytes pub(32);
@@ -172,7 +235,10 @@ struct Connection {
         uint32_t number;
         memcpy(&number, code.data(), 4);
         require(confirm(to_string(1000000 + ntohl(number) % 1000000).substr(1)), "cancel");
-        sendPacket("approve", {{"image", encode(mac(key, "Mac confirmed"))}});
+        Json approval = {{"image", encode(mac(key, "Mac confirmed"))}};
+        if (previous.size() == 16)
+            approval["previousProof"] = encode(mac(previous, "PuriCamera.replace.v1." + encode(key)));
+        sendPacket("approve", approval);
         require(CRYPTO_memcmp(expect("approve").data(), mac(key, "iPhone confirmed").data(), 32) == 0);
         return key;
     }

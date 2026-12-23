@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+out="$PWD/.build/check-wire"
+mkdir -p "$out"
+xcrun swiftc -O -whole-module-optimization -import-objc-header Shared/Imports.h -I Core \
+  Shared/{Link,MediaWire,Realtime,Enrollment,InputFrame,Codec}.swift Tools/WireCheck/main.swift \
+  -Xcc -DPSM_COMPAT_VERSION=0x05010000L -o "$out/write"
+"$out/write" "$out"
+openssl=${OPENSSL_ROOT:-/opt/homebrew/opt/openssl@3}
+clang++ -std=c++20 -IWindows/native -I"${WIN_DEPS:-$PWD/.build/win64}" -I"$openssl/include" \
+  Tools/WireCheck/reader.cpp -L"$openssl/lib" -lssl -lcrypto -o "$out/read"
+cd "$out"
+./read

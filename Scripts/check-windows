@@ -6,7 +6,7 @@ root=${WIN_DEPS:-"$PWD/.build/win64"}
 compiler=${CXX_WINDOWS:-"$root/llvm/bin/x86_64-w64-mingw32-clang++"}
 openssl=${OPENSSL_WINDOWS:-"$root/openssl-3.5.10/include"}
 "$compiler" -std=c++20 -fsyntax-only -Werror -Wall -Wextra \
-  -DNOMINMAX -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN \
+  -DPSM_COMPAT_VERSION=0x05010000L -DNOMINMAX -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN \
   -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000B \
   -I"$openssl" -I"$root" Windows/native/app.cpp Windows/native/source.cpp
 echo "Windows x64 C++ syntax and type checks passed"

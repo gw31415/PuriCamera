@@ -1,4 +1,4 @@
-# PuriCamera 0.2.1（41）｜iPhone 無料配布
+# PuriCamera 0.2.1（43）｜iPhone 無料配布
 
 日本語での初回提出用。App Store Connect の登録・審査提出・公開は別の操作です。
 

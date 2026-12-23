@@ -62,7 +62,7 @@ FaceTimeとのカメラ併用、TrueDepth、OSの許可画面、USB、Bluetooth�
 ## 実装上の選択と制約
 
 - Swift + [Purism Core](https://github.com/SakuraMotion/PurismCore) 1069334965522df5d0b791e97f01e26b19c45456 のC実装（MIT、Core/LICENSE、v5 ABI）。公式SDKは不要。両OSともMetal。物理演算は姿勢とphysics3の角度出力に合わせた独自の揺れ計算。公式ランタイムと描画・物理演算が異なることがある。
-- iPhoneが最終パラメータを決定する。描画をMacにするとパラメータだけを転送し、iPhoneにするとVideoToolboxのH.264を転送する。フレームを独立して捨てられるよう毎フレームIDR、目標8Mbps。JSONのBase64分も帯域を消費する。
+- iPhoneが最終パラメータを決定する。描画をMacにするとパラメータだけを転送し、iPhoneにするとVideoToolboxのH.264を転送する。開発版のMacでは既定でH.264短GOP、目標4Mbps。詳細設定で全IDRとHEVCを選択可能。旧形式は全IDR、8Mbps。
 - 設計書の相互証明書方式をKeychainに保存するランダム128ビット鍵のTLS-PSKに変更。経路ごとに制御とデータを同じ長さ付きTCP接続で運ぶ。輻輳時の制御遅延は要実測。切替は新旧接続を並行稼働し、拡張が返す受理PTSとiPhoneのAckで確定する。永続的なSQLite台帳は使わず、接続UUID、拡張の世代、ホスト時刻と短い保持期限で古い画像を除く。USBの着脱はIOKit、ワイヤレスサービスの出入りはBonjour、カメラの使用とフレーム受理はCMIO通知で検出する。Mac は定期的な再試行を行わず、iPhone が起動時や接続の切断時に出す Bonjour 通知と USB の着脱をきっかけに接続する。新しい通知が古い接続の切断より先に届いたときは、その接続に一度だけ応答を求める。iPhone の更新後はアプリを前面で開く。すぐに再試行するには Mac の設定で「接続を再試行」を押す。
 - 署名済みMacアプリからのCMIO sinkに限定し、sourceは固定UUIDで出力する。初回の比較番号は一時鍵から導出し、共有鍵を入力・送信しない。Scripts/check-pair で照合と接続方式の判定を確認できる。
 

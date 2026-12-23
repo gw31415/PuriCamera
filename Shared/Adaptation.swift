@@ -328,7 +328,7 @@ final class Adaptation {
   }
 
   private func isFresh(_ input: InputFrame) -> Bool {
-    guard let face = input.faceTime, face >= 0, input.captureTime >= face else { return false }
+    guard input.mouthCover == 0, let face = input.faceTime, face >= 0, input.captureTime >= face else { return false }
     return input.captureTime - face <= AdaptationLimits.maxFaceAge
   }
 

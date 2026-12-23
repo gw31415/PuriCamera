@@ -3,6 +3,23 @@ import IOKit
 import IOKit.ps
 import Network
 
+// The peer-enabled browser can report the same Bonjour record before the
+// LAN-only browser after an iPhone relaunch. Give LAN a bounded head start.
+struct PeerWindow {
+  private var deadline: Double?
+
+  mutating func update(hasPeers: Bool, at time: Double) -> Double? {
+    guard hasPeers else { deadline = nil; return nil }
+    guard deadline == nil else { return nil }
+    deadline = time + 0.4
+    return 0.4
+  }
+
+  func waits(at time: Double, lanAvailable: Bool, lanFailed: Bool) -> Bool {
+    !lanAvailable && !lanFailed && time < (deadline ?? 0)
+  }
+}
+
 enum Cable {
   static func phones() -> [String] {
     var iterator: io_iterator_t = 0
@@ -71,7 +88,7 @@ extension Session {
   // A new advertisement can arrive before the previous TCP session reports EOF.
   // Check that session once, without disconnecting it just because another phone appeared.
   private func phoneAnnounced() {
-    failedUSB.removeAll()
+    if candidate == nil && active == nil { failedUSB.removeAll() }
     candidate?.newPhoneAnnouncement = true
     guard let path = active, path.connectionCheck == nil else { return }
     let check = UUID()
@@ -119,25 +136,64 @@ extension Session {
     code = key
     if cables == nil { cables = CableEvents(self) }
     connected = Cable.phones()
-    camera.demandChanged = { [weak self] in self?.syncDemand() }
-    camera.received = { [weak self] in self?.received() }
+    browse(key, peers: false)
+    schedulePeerSearch()
+  }
+
+  // Keep the infrastructure browser running. Continuous peer discovery can
+  // interrupt LAN traffic periodically even with an established QUIC path.
+  private func schedulePeerSearch() {
+    guard let discovery, peerDiscovery == nil, policy != .wired else { return }
+    work.asyncAfter(deadline: .now() + 1.5) { [weak self, weak discovery] in
+      guard let self, let discovery, self.discovery === discovery,
+        self.active == nil, self.candidate == nil, self.policy != .wired, self.peerDiscovery == nil else { return }
+      self.browse(self.code, peers: true)
+    }
+  }
+
+  private func browse(_ key: String, peers: Bool) {
     let p = NWParameters.tcp
-    p.includePeerToPeer = true
+    p.includePeerToPeer = peers
     p.requiredInterfaceType = .wifi
     let browser = NWBrowser(for: .bonjour(type: service, domain: nil), using: p)
-    discovery = browser
+    if peers { peerDiscovery = browser } else { discovery = browser }
     browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
-      guard let self, let browser, self.discovery === browser else { return }
-      let endpoints = Set(results.map { $0.endpoint }.filter { !Enrollment.pairing($0) })
-      guard endpoints != self.nearby else { return }
-      if !endpoints.subtracting(self.nearby).isEmpty { self.phoneAnnounced() }
-      self.nearby = endpoints
-      self.attempted.formIntersection(endpoints)
+      guard let self, let browser, (peers ? self.peerDiscovery : self.discovery) === browser else { return }
+      let endpoints = Set(results.map { $0.endpoint }.filter {
+        guard case .service(let name, _, _, _) = $0 else { return false }
+        let parts = name.split(separator: "-")
+        return parts.count == 3 && name == Pair.macService(key, nonce: String(parts[1]))
+      }.map { WirelessEndpoint(service: $0, infrastructure: !peers) })
+      if peers {
+        self.peerEndpoints = endpoints
+        if let delay = self.peerWindow.update(hasPeers: !endpoints.isEmpty, at: now()) {
+          work.asyncAfter(deadline: .now() + delay) { [weak self, weak browser] in
+            guard let self, let browser, self.peerDiscovery === browser else { return }
+            self.reconcile()
+          }
+        }
+      } else { self.lanEndpoints = endpoints }
+      let available = self.lanEndpoints.union(self.peerEndpoints)
+      guard available != self.nearby else { return }
+      if !available.subtracting(self.nearby).isEmpty { self.phoneAnnounced() }
+      self.nearby = available
+      self.attempted.formIntersection(available)
       self.reconcile()
     }
     browser.start(queue: work)
   }
+  private func stopPeerSearch() {
+    peerDiscovery?.cancel()
+    peerDiscovery = nil
+    peerEndpoints.removeAll()
+    peerWindow = PeerWindow()
+    nearby = lanEndpoints
+    attempted.formIntersection(nearby)
+  }
+
   func disable() {
+    stopPeerSearch()
+    lanEndpoints.removeAll()
     discovery?.cancel()
     discovery = nil
     retryAvailable(false)
@@ -149,6 +205,16 @@ extension Session {
     guard discovery != nil else { return }
     // Reapplying the same preferences only helps if it clears a failed attempt.
     defer {
+      if policy == .wired || active?.mode.usb == true || active?.infrastructure == true {
+        stopPeerSearch()
+      } else if active == nil && candidate == nil {
+        // Even a visible LAN service may be unreachable on an isolated WLAN.
+        if !lanEndpoints.isEmpty, lanEndpoints.isSubset(of: attempted), peerDiscovery == nil {
+          browse(code, peers: true)
+        } else {
+          schedulePeerSearch()
+        }
+      }
       let usbRetry = policy != .wireless && !failedUSB.isDisjoint(with: connected)
         && (active?.mode.usb != true || active?.mode.phone != desiredPhone)
       let wirelessRetry = policy != .wired && !attempted.isDisjoint(with: nearby)
@@ -190,6 +256,9 @@ extension Session {
       if active == nil || policy != .auto { stop(status) } else { update(status) }
       return
     }
+    if !wired, active == nil, peerWindow.waits(at: now(),
+      lanAvailable: !lanEndpoints.subtracting(attempted).isEmpty,
+      lanFailed: !lanEndpoints.isDisjoint(with: attempted)) { return }
     prepare(desired)
   }
 }

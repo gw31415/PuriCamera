@@ -137,11 +137,13 @@ final class CameraOut {
       ptr.release()
       return nil
     }
+    CameraFeed.shared.publish(image)
     return Int64((t.seconds * 1e6).rounded())
   }
   var idle: Bool { text(stream, 0x6c32_646d) == "0" }
   var ack: Int64 { Int64(text(stream, 0x6c32_6f6b) ?? "") ?? 0 }
   func stop() {
+    if queue != nil { CameraFeed.shared.publish(nil) }
     for (key, block) in listeners {
       var a = address(key)
       CMIOObjectRemovePropertyListenerBlock(stream, &a, work, block)

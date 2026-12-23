@@ -1,5 +1,6 @@
 import CryptoKit
 import AppKit
+import SwiftUI
 import CoreVideo
 import Foundation
 @testable import PuriCamera
@@ -696,6 +697,12 @@ do {
 
   let revision = work.sync { () -> UUID in
     studio.preview.configure(UUID(), imported, studio.current, request: UUID())
+    let original = studio.preview.previewPose
+    studio.preview.configure(UUID(), imported, studio.current, request: UUID())
+    check(original != nil && studio.preview.previewPose === original, "settings handoff keeps expression filters")
+    studio.preview.close()
+    studio.preview.configure(UUID(), imported, studio.current, request: UUID())
+    check(studio.preview.previewPose === original, "short preview gap keeps expression filters")
     return studio.current.revision
   }
   try work.sync {
@@ -792,10 +799,126 @@ do {
   ctx.fill(CGRect(x: 0, y: 40, width: 80, height: 40))
   let data = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(
     using: .png, properties: [:])!
+  let source = try CameraBackground.source(data)
+  let top = BackgroundCrop(zoom: 2, x: 0.5, y: 0)
+  let bottom = top.moved(CGSize(width: 5000, height: -5000), image: source, width: 320)
+  check(bottom.x == 0 && bottom.y == 1, "crop cannot drag past image edges")
+  let upper = try CameraBackground.prepare(source, crop: top)
+  let lower = try CameraBackground.prepare(source, crop: bottom)
+  func red(_ value: CameraBackground) -> CGFloat {
+    NSBitmapImageRep(cgImage: value.image).colorAt(x: 640, y: 360)!.usingColorSpace(.deviceRGB)!.redComponent
+  }
+  check(red(upper) > 0.9 && red(lower) < 0.1, "drag direction matches exported crop")
+  MainActor.assumeIsolated {
+    let old = PreviewEngine.Frame(image: lower.image, ids: [:], values: [])
+    @MainActor func sample(_ connected: Bool, _ enabled: Bool, _ photo: CGImage?, _ frame: PreviewEngine.Frame?) -> CGFloat {
+      let picture = MacPreviewPicture(connected: connected, fadeExit: enabled, background: photo,
+        frame: frame, key: nil).frame(width: 320, height: 180)
+      guard let image = ImageRenderer(content: picture).cgImage else { return -1 }
+      return NSBitmapImageRep(cgImage: image).colorAt(x: 32, y: 32)?.usingColorSpace(.deviceRGB)?.redComponent ?? -1
+    }
+    check(sample(false, true, upper.image, old) > 0.9, "offline preview ignores the last avatar")
+    check(sample(true, true, upper.image, nil) > 0.9, "reconnection waits on the background")
+    check((0...0.08).contains(sample(true, true, upper.image, old)), "first frame replaces the background")
+    check((0.06...0.20).contains(sample(false, true, nil, old)), "no image uses the camera clear color")
+    check((0...0.08).contains(sample(false, false, upper.image, old)), "disabled option keeps the waiting view")
+  }
+  let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: folder) }
+  var store = try BackdropStore(root: folder)
+  let first = try store.save(upper), second = try store.save(lower)
+  var a = BackdropSet(), b = BackdropSet()
+  a.select(first)
+  b.select(first)
+  try store.commit(["a": a, "b": b])
+  b.select(second, replacing: first)
+  try store.commit(["a": a, "b": b])
+  store = try BackdropStore(root: folder)
+  check(store.sets["a"]?.selected == first && store.sets["b"]?.selected == second,
+    "model selection and independent crops survive reload")
+  b.select(first)
+  b.select(nil)
+  check(b.images == [second, first] && b.selected == nil, "background off preserves gallery")
+  b.remove(first)
+  try store.commit(["a": a, "b": b])
+  check(store.load(first) != nil, "removal keeps another model's copy")
+  a.remove(first)
+  try store.commit(["a": a, "b": b])
+  check(store.load(first) == nil && store.load(second) != nil, "unreferenced image removed")
+  check(!BackdropSet(images: ["../x"]).valid && !BackdropSet(images: [first], selected: second).valid,
+    "invalid gallery cannot be imported")
+  let peerFolder = folder.appending(path: "peer")
+  let origin = Studio(files: []), peer = Studio(files: [])
+  work.sync {
+    origin.backdrops = store
+    peer.backdrops = try? BackdropStore(root: peerFolder)
+    peer.remoteIDs = ["b"]
+    var outbound = 0
+    origin.send = { packet in outbound += 1; peer.receive(packet) }
+    peer.send = { origin.receive($0) }
+    var sync = b
+    sync.revision = 10
+    peer.mergeBackdrops(["b": sync])
+    peer.mergeBackdrops(["b": sync])
+    check(outbound == 1 && peer.backdrops?.load(second) != nil, "fetch missing image only once")
+    peer.mergeBackdrops(["b": BackdropSet(revision: 11)])
+    peer.mergeBackdrops(["b": sync])
+    check(peer.backdrops?.load(second) == nil && peer.backdrops?.sets["b"]?.images == [],
+      "newer removal survives stale gallery")
+    origin.send = nil
+    peer.send = nil
+  }
   let background = try CameraBackground.prepare(data)
   check(
     background.image.width == 1280 && background.image.height == 720,
     "background fits camera resolution")
+  func cameraPixel(_ frame: CVPixelBuffer?, y: Int = 40) -> UInt32 {
+    guard let frame else { return 0 }
+    CVPixelBufferLockBaseAddress(frame, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+    return CVPixelBufferGetBaseAddress(frame)!.load(fromByteOffset: y * CVPixelBufferGetBytesPerRow(frame) + 160,
+      as: UInt32.self)
+  }
+  let offline = CameraStandby.background(background)
+  check(cameraPixel(offline) & 0x00ff0000 > 0x00ef0000 && cameraPixel(offline, y: 690) & 0x00ff0000 < 0x00100000,
+    "virtual camera standby is upright")
+  let clear = CameraStandby.background(nil)
+  let blue = cameraPixel(clear)
+  check((28...34).contains((blue >> 16) & 255) && (62...70).contains(blue & 255),
+    "standby without photo uses the renderer clear color")
+  if let offline, let clear {
+    let standby = CameraStandby()
+    let halfway = standby.blend(offline, over: clear, amount: 0.5)
+    check((130...155).contains((cameraPixel(halfway) >> 16) & 255), "standby fade composites both frames")
+    check(standby.blend(offline, over: clear, amount: 0) === clear &&
+      standby.blend(offline, over: clear, amount: 1) === offline, "static endpoints reuse camera pixels")
+  }
+  var order = DrawableOrder()
+  var keys: [Int32] = [2, 0, 0]
+  keys.withUnsafeMutableBufferPointer { values in
+    order.update(UnsafeBufferPointer(values))
+    check(order.indices == [1, 2, 0], "stable order for ties")
+    values[0] = -1
+    order.update(UnsafeBufferPointer(values))
+    check(order.indices == [0, 1, 2], "in-place order change")
+    values[0] = 2
+    order.update(UnsafeBufferPointer(values))
+    check(order.indices == [1, 2, 0], "restore original order")
+  }
+  var pressure = RenderResolution()
+  for _ in 0..<59 { pressure.observe(gpuMS: 25, hot: false, quality: 0) }
+  check(!pressure.reduced, "preserve native detail during short spikes")
+  pressure.observe(gpuMS: 25, hot: false, quality: 0)
+  check(pressure.reduced, "sustained GPU overload")
+  var recovering = pressure
+  for _ in 0..<149 { recovering.observe(gpuMS: 4, hot: false, quality: 0) }
+  check(recovering.reduced, "delay recovery")
+  recovering.observe(gpuMS: 4, hot: false, quality: 0)
+  check(!recovering.reduced, "restore native detail")
+  for _ in 0..<60 { recovering.observe(gpuMS: 4, hot: true, quality: 0) }
+  check(recovering.reduced, "thermal pressure")
+  recovering.observe(gpuMS: 25, hot: true, quality: 2)
+  check(!recovering.reduced, "quality priority always native")
   let avatar = try Avatar(ModelFile(ModelFile.standard))
   for preview in [true, false] {
     let renderer = try Renderer(avatar, preview: preview)
@@ -807,6 +930,57 @@ do {
     }
     let first = renderer.draw(avatar.base, background: background)
     let second = renderer.draw(avatar.base)
+    func pixels(_ buffer: CVPixelBuffer?) -> [UInt8] {
+      guard let buffer else { return [] }
+      CVPixelBufferLockBaseAddress(buffer, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+      let bytes = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+      let stride = CVPixelBufferGetBytesPerRow(buffer)
+      var samples = [UInt8]()
+      for y in Swift.stride(from: 0, to: CVPixelBufferGetHeight(buffer), by: 13) {
+        for x in Swift.stride(from: 0, to: CVPixelBufferGetWidth(buffer), by: 13) {
+          samples.append(bytes[y * stride + 4 * x + 2])
+        }
+      }
+      return samples
+    }
+    if !preview {
+      let adaptive = try Renderer(avatar, resolution: pressure)
+      for visibility: Float in [1, 0.5, 0, 1] {
+        let image = adaptive.draw(avatar.base, background: background, visibility: visibility, quality: 0)
+        check(image.map { CVPixelBufferGetWidth($0) == 1280 && CVPixelBufferGetHeight($0) == 720 } == true
+          && corner(image) > 240 && adaptive.resolution.reduced, "adaptive camera format and orientation")
+      }
+      let restored = pixels(adaptive.draw(avatar.base, quality: 2))
+      check(!adaptive.resolution.reduced && !restored.isEmpty && restored == pixels(second), "quality restores native pixels")
+    }
+    func allPixels(_ buffer: CVPixelBuffer?) -> Data {
+      guard let buffer, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return Data() }
+      defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+      guard let base = CVPixelBufferGetBaseAddress(buffer) else { return Data() }
+      let stride = CVPixelBufferGetBytesPerRow(buffer)
+      var bytes = Data()
+      for row in 0..<CVPixelBufferGetHeight(buffer) {
+        bytes.append(base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self),
+          count: CVPixelBufferGetWidth(buffer) * 4)
+      }
+      return bytes
+    }
+    for angle: Float in [-25, 25, 0, -25] {
+      let pose = avatar.pose(["ParamAngleX": angle, "ParamEyeLOpen": angle < 0 ? 0 : 1])
+      let cached = allPixels(renderer.draw(pose))
+      let fresh = try Renderer(Avatar(ModelFile(ModelFile.standard)), preview: preview, batchMasks: false)
+      check(!cached.isEmpty && cached == allPixels(fresh.draw(pose)),
+        "batched masks and cached order match single-mask renderer at angle \(angle), preview=\(preview)")
+    }
+    for bg in [background, nil] {
+      let shown = pixels(renderer.draw(avatar.base, background: bg))
+      let partial = pixels(renderer.draw(avatar.base, background: bg, visibility: 0.5))
+      let hidden = pixels(renderer.draw(avatar.base, background: bg, visibility: 0))
+      check(!shown.isEmpty && shown != hidden && shown.count == partial.count && shown.count == hidden.count &&
+        shown.indices.allSatisfy { abs(Int(shown[$0]) + Int(hidden[$0]) - 2 * Int(partial[$0])) <= 4 },
+        "whole model fades evenly, preview=\(preview), photo=\(bg != nil)")
+    }
     check(
       corner(first) > 240 && (28...34).contains(corner(second)),
       "background upright and removable, preview=\(preview)")
