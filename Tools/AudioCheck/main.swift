@@ -189,6 +189,34 @@ do {
   check(near(profile.fundamental ?? 0, 125, 1), "reference F0 \(profile.fundamental ?? 0) Hz")
 }
 
+// A saved per-mic profile must drive actual mouth outputs on held-out vowels.
+do {
+  var data: Data?
+  let store = VoiceProfileStore(storage: .init(load: { data }, save: { data = $0; return true }))
+  let key = "iOS:test-input"
+  store.save(profile, for: key)
+  let e = AudioFeatureExtractor()!
+  e.setProfile(store.profile(for: key))
+  let engine = Inference(defaults: nil, constrained: { false })
+  engine.options.voiceShape.enabled = true
+  let id = UUID()
+  var t: Int64 = 1_000_000
+  for v in Synth.vowels {
+    let frames = analyse(Synth.vowel(v.name, seconds: 0.5, db: -26, pitch: v.f0 * 1.04, seed: 982), e)
+    var applied = 0
+    for f in frames {
+      t += 10_000
+      var input = InputFrame(sessionID: id, epoch: 1, sequence: UInt64(t), captureTime: t,
+        duration: 10_000, faceTime: nil, values: f.values, confidence: f.values.mapValues { _ in f.confidence },
+        audioEpoch: 1, audioSource: "iphone")
+      input.values[InferenceChannel.audioAge] = 0.03
+      Microphone.inferLive(&input, using: engine)
+      if input.values[InferenceChannel.mouthOpen] != nil { applied += 1 }
+    }
+    check(applied > frames.count / 2, "saved mic profile drives \(v.name): \(applied)/\(frames.count)")
+  }
+}
+
 // MARK: Features with the profile
 
 do {

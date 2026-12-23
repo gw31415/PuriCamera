@@ -396,6 +396,34 @@ for withFace in [true, false] {
     "advance cannot revive expired audio")
 }
 
+// A 100 ms callback following 30 ms of overlap leaves the old three-hop
+// worker on stale audio. Fresh audio must actually drive a mouth channel.
+do {
+  let w = World()
+  w.choose(.iphone)
+  w.phone.setDemand(true)
+  w.run(100_000)
+  let engine = Inference(defaults: nil, constrained: { false })
+  engine.options.voiceShape = .init(enabled: true, strength: 0.6)
+  let vowel: [String: Float] = ["audio.speech": 1, "audio.A": 1, "audio.I": 0, "audio.U": 0,
+    "audio.E": 0, "audio.O": 0, "audio.open": 0.8, "audio.closure": 0]
+  var ring = AudioSampleRing()
+  let batch = [Float](repeating: 0, count: 2080)
+  let t = Double(w.t + 200_000) / 1e6
+  batch.withUnsafeBufferPointer { ring.push($0.baseAddress!, count: $0.count, time: t - 0.13) }
+  var window = [Float](repeating: 0, count: AudioAnalysis.window)
+  for hop in 1...10 {
+    let stamp = window.withUnsafeMutableBufferPointer { ring.pull(into: $0, now: t) }!
+    w.phoneMic.onFeatures?(microseconds(stamp.center), vowel, 1)
+    if hop == 3 || hop == 10 {
+      var f = frameAt(w.t + 200_000)
+      w.phone.enrich(&f)
+      Microphone.inferLive(&f, using: engine)
+      check((f.values[InferenceChannel.mouthOpen] != nil) == (hop == 10), "batch freshness at hop \(hop)")
+    }
+  }
+}
+
 // Input names are shown locally and never cross the link, from either end.
 for mode in [MicrophoneMode.iphone, .mac] {
   let w = World()

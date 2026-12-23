@@ -19,6 +19,14 @@ struct InferenceSettings: View {
   #if os(iOS)
     @ObservedObject private var store = ExpressionDraft.shared
     @ObservedObject private var model = InferenceModel.shared
+    @ObservedObject private var mic = MicrophoneModel.shared
+
+    private func detail(_ feature: InferenceFeature) -> String {
+      let note = model.status[feature] ?? "準備中"
+      guard feature == .voiceShape, note != "オフ" else { return note }
+      if mic.status.source == nil { return mic.status.message }
+      return note
+    }
 
     var body: some View {
       section(
@@ -63,7 +71,7 @@ struct InferenceSettings: View {
             ).accessibilityLabel(strength)
           }
         }
-        StatusRow("適用中の状態", available ? model.status[feature] ?? "" : "利用不可")
+        StatusRow("適用中の状態", available ? detail(feature) : "利用不可")
         if feature == .voiceShape {
           NavigationLink("母音を学習（音声）") {
             MicrophoneSettings(linksToExpression: false).navigationTitle("音声")

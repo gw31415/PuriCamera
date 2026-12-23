@@ -86,6 +86,36 @@ voice["audio.closure"] = 0.9
 out = run(builtin, 1_132_000, voice)
 check(out[InferenceChannel.mouthOpen] == 0 && out[InferenceChannel.lipClose] == 0.9, "closure")
 
+// Distinguish audio routing, missing calibration and weak evidence without inventing motion.
+do {
+  let probe = make([VoiceShapeProvider()])
+  func reason(_ text: String) {
+    check(probe.status[.voiceShape]?.contains(text) == true, "voice status: " + text)
+  }
+  run(probe, 1_000_000)
+  reason("音声データ")
+  run(probe, 1_033_000, ["audio.speech": 0])
+  reason("声を待って")
+  run(probe, 1_066_000, ["audio.speech": 1])
+  reason("母音を学習")
+  var v = voice
+  v["audio.closure"] = 0
+  v["audio.A"] = 0.3
+  run(probe, 1_099_000, v)
+  reason("判別できません")
+  v["audio.A"] = 0.9
+  v[InferenceChannel.audioAge] = 0.11
+  check(run(probe, 1_132_000, v).isEmpty, "expired voice stays out")
+  reason("遅れて")
+  v[InferenceChannel.audioAge] = 0.025
+  run(probe, 1_165_000, v)
+  reason("口を動かして")
+  check(run(probe, 1_198_000, ["audio.speech": 0]).isEmpty, "only the label persists")
+  reason("直前")
+  run(probe, 1_231_000, ["audio.speech": 0], audio: 2)
+  reason("声を待って")
+}
+
 // Style needs both face and intonation.
 let smile: [String: Float] = ["arkit.mouthSmileLeft": 0.6, "arkit.mouthSmileRight": 0.6]
 check(run(builtin, 1_165_000, smile).isEmpty, "silent smile")

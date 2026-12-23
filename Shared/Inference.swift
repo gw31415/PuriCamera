@@ -65,6 +65,7 @@ final class Inference {
     var latest: InferenceResult?
     var cooldownUntil = 0.0
     var note = "入力待ち"
+    var lastApplied: Int64?
     init(_ provider: InferenceProvider) { self.provider = provider }
   }
 
@@ -134,6 +135,7 @@ final class Inference {
     slot.pending = nil
     slot.latest = nil
     slot.note = "入力待ち"
+    slot.lastApplied = nil
     if slot.provider.info.feature == .events { active = [:] }
     slot.provider.reset()
   }
@@ -354,7 +356,32 @@ final class Inference {
         wrote = true
       }
     }
-    slot.note = wrote ? "推定中" : "確かな推定がないため、基準の動きを使用中"
+    if feature == .voiceShape {
+      if wrote { slot.lastApplied = now }
+      let mic = input.audioSource == "mac" ? "Mac" : "iPhone"
+      let reason: String
+      if scale == 0 { reason = "強さが0%です" }
+      else if wrote { reason = "声に合わせて口を動かしています" }
+      else if input.values[AudioChannel.speech] == nil { reason = "音声データを待っています" }
+      else if (input.values[AudioChannel.speech] ?? 0) >= 0.6 &&
+        !AudioChannel.vowels.allSatisfy({ input.values[$0] != nil }) {
+        reason = "このマイクで母音を学習し、「適用」を押してください"
+      } else if let last = slot.lastApplied, now - last < 1_000_000 {
+        // Only the label persists. Never replay an expired mouth shape.
+        reason = "直前の声を口の動きに反映しました"
+      } else if (input.values[AudioChannel.speech] ?? 0) < 0.6 {
+        reason = "声を待っています"
+      } else if (input.values[InferenceChannel.audioAge] ?? 0) >= 0.1 {
+        reason = "音声が遅れて届いています"
+      } else if (input.confidence[AudioChannel.speech] ?? 0) < 0.5 {
+        reason = "音声の遅れや音割れで判定できません"
+      } else {
+        reason = "声を検出しましたが、母音を判別できません"
+      }
+      slot.note = mic + "のマイク・" + reason
+    } else {
+      slot.note = wrote ? "推定中" : "顔の動きと声の抑揚がそろうのを待っています"
+    }
   }
 
   private func publish() {

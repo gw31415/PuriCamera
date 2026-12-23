@@ -705,7 +705,7 @@ final class AudioCapture {
     reconcile()
   }
 
-  // MARK: Worker. At most three windows per 10 ms; anything older is dropped by the ring.
+  // MARK: Worker. Catch up with batched microphone callbacks without monopolizing work.
 
   /// Window storage shared with the locked copy for the duration of one pull.
   private struct Scratch: @unchecked Sendable {
@@ -720,8 +720,11 @@ final class AudioCapture {
 
   private func drain() {
     guard let token = running, token == generation else { return }
-    var budget = 3
-    while budget > 0 {
+    // A 100 ms callback contains ten hops. Draining only three per tick can leave
+    // even the newest estimate outside the 60 ms confidence window.
+    let deadline = now() + 0.002
+    var budget = 12
+    while budget > 0 && (budget == 12 || now() < deadline) {
       guard let pulled = pull() else { break }
       budget -= 1
       if pulled.gap {
