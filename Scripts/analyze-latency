@@ -3,15 +3,20 @@
 import re
 import sys
 
+# Match complete log records before converting any fields. A truncated line
+# must neither abort the report nor claim a frame's first presentation.
+stage_record = re.compile(
+    r'PuriStage ([0-9]{1,19}),([IPM]),([QT]),(-?[0-9]{1,19}(?:,-?[0-9]{1,19}){7})\s*$'
+)
+output_record = re.compile(r'PuriOut ([0-9]{1,19}),([0-9]{1,19})\s*$')
+
 frames, outputs = {}, {}
 for line in sys.stdin:
-    stage = re.search(r'PuriStage (\d+),([IPM]),([QT]),([0-9,-]+)', line)
+    stage = stage_record.search(line)
     if stage:
         stamp, kind, path, values = stage.groups()
-        fields = list(map(int, values.split(',')))
-        if len(fields) == 8:
-            frames[stamp] = (kind, path, *fields)
-    output = re.search(r'PuriOut (\d+),(\d+)', line)
+        frames[stamp] = (kind, path, *map(int, values.split(',')))
+    output = output_record.search(line)
     if output:
         outputs.setdefault(output[1], int(output[2]))
 
